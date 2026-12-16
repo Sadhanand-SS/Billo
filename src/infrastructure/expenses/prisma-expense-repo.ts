@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
 import { type ActionResult, fail, ok } from '@/application/errors';
 import type {
@@ -13,7 +14,7 @@ import {
   canEditExpense,
   checkClearAllPreconditions,
   checkFormerMemberInvariant,
-  partitionArchivedSettlementsByContext,
+  partitionArchivedSettlementsByArchiveBatch,
 } from '@/domain/expense-edit/expense-edit-rules';
 import type { ExpenseCategoryValue } from '@/domain/expenses/categories';
 import { computeNetBalances, diffNetBalances } from '@/domain/ledger/net-balances';
@@ -297,6 +298,7 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
             category: input.category,
             description: input.description,
             splitMethod: input.splitMethod,
+            archiveBatchId: null,
             version: { increment: 1 },
             updatedBy: input.actorUserId,
           },
@@ -433,6 +435,7 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
           data: {
             deletedAt: input.now,
             deletedBy: input.actorUserId,
+            archiveBatchId: null,
             version: { increment: 1 },
           },
         });
@@ -732,7 +735,12 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
 
         const expenseIds = expenses.map((e) => e.id);
         const settlementIds = settlements.map((s) => s.id);
-        const mark = { archivedAt: input.now, archivedBy: input.actorUserId };
+        const archiveBatchId = randomUUID();
+        const mark = {
+          archivedAt: input.now,
+          archivedBy: input.actorUserId,
+          archiveBatchId,
+        };
 
         await tx.expense.updateMany({
           where: { id: { in: expenseIds } },
@@ -761,6 +769,7 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
             entityId: input.groupId,
             before: null,
             after: {
+              archiveBatchId,
               expenseIds,
               settlementIds,
               archivedCount: expenseIds.length,
@@ -875,13 +884,14 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
       groupId: input.groupId,
       requestId: input.requestId,
       work: async (tx) => {
-        const [expenses, settlements, liveExpenses, liveSettlements, members] = await Promise.all([
+        const [expenses, settlements, liveSettlements, members] = await Promise.all([
           tx.expense.findMany({
             where: { groupId: input.groupId, deletedAt: null, archivedAt: { not: null } },
             select: {
               id: true,
               payerUserId: true,
               amountPaise: true,
+              archiveBatchId: true,
               splits: { select: { userId: true, sharePaise: true } },
             },
           }),
@@ -894,16 +904,9 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
               amountPaise: true,
               settledOn: true,
               note: true,
+              archiveBatchId: true,
             },
             orderBy: [{ settledOn: 'asc' }, { createdAt: 'asc' }],
-          }),
-          tx.expense.findMany({
-            where: { groupId: input.groupId, ...LIVE_EXPENSE_WHERE },
-            select: {
-              payerUserId: true,
-              amountPaise: true,
-              splits: { select: { userId: true, sharePaise: true } },
-            },
           }),
           tx.settlement.findMany({
             where: { groupId: input.groupId, ...LIVE_SETTLEMENT_WHERE },
@@ -912,6 +915,7 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
               toUserId: true,
               amountPaise: true,
             },
+            orderBy: [{ settledOn: 'asc' }, { createdAt: 'asc' }],
           }),
           tx.groupMember.findMany({
             where: { groupId: input.groupId },
@@ -929,11 +933,37 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
           };
         }
 
-        // Archived settlements whose backing expense debt no longer exists (deleted, cleared, or
-        // already settled by a newer settlement) must never re-enter live net calculations.
-        const { restorable, orphaned } = partitionArchivedSettlementsByContext({
-          baseExpenses: [...liveExpenses, ...expenses],
-          baseSettlements: liveSettlements,
+        // Load only unmodified live expenses sharing an archived settlement's originating batchId;
+        // unrelated post-archive expenses (e.g. E3) carry null or another batchId and are excluded.
+        const settlementBatchIds = Array.from(
+          new Set(
+            settlements
+              .map((s) => s.archiveBatchId)
+              .filter((id): id is string => typeof id === 'string'),
+          ),
+        );
+        const liveBatchExpenses =
+          settlementBatchIds.length > 0
+            ? await tx.expense.findMany({
+                where: {
+                  groupId: input.groupId,
+                  deletedAt: null,
+                  archivedAt: null,
+                  archiveBatchId: { in: settlementBatchIds },
+                },
+                select: {
+                  id: true,
+                  payerUserId: true,
+                  amountPaise: true,
+                  archiveBatchId: true,
+                  splits: { select: { userId: true, sharePaise: true } },
+                },
+              })
+            : [];
+
+        const { restorable, orphaned } = partitionArchivedSettlementsByArchiveBatch({
+          cohortExpenses: [...expenses, ...liveBatchExpenses],
+          liveSettlements,
           archivedSettlements: settlements,
         });
 
@@ -955,9 +985,10 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
         }
 
         const expenseIds = expenses.map((e) => e.id);
+        const liveBatchExpenseIds = liveBatchExpenses.map((e) => e.id);
         const restorableIds = restorable.map((s) => s.id);
         const orphanedIds = orphaned.map((s) => s.id);
-        const clearMark = { archivedAt: null, archivedBy: null };
+        const clearMark = { archivedAt: null, archivedBy: null, archiveBatchId: null };
 
         if (expenseIds.length > 0) {
           await tx.expense.updateMany({
@@ -966,6 +997,13 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
               ...clearMark,
               version: { increment: 1 },
             },
+          });
+        }
+
+        if (liveBatchExpenseIds.length > 0) {
+          await tx.expense.updateMany({
+            where: { id: { in: liveBatchExpenseIds } },
+            data: { archiveBatchId: null },
           });
         }
 
@@ -978,7 +1016,7 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
 
         if (orphanedIds.length > 0) {
           // settlement_guard() forbids simultaneous unarchive+void or voiding while archived_at IS NOT NULL,
-          // so clear archive flags first and void in the second statement inside the same transaction.
+          // so clear archive flags and batch lineage first, then void in the second statement inside the tx.
           await tx.settlement.updateMany({
             where: { id: { in: orphanedIds } },
             data: clearMark,
@@ -1090,6 +1128,7 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
               select: {
                 payerUserId: true,
                 amountPaise: true,
+                archiveBatchId: true,
                 splits: { select: { userId: true, sharePaise: true } },
               },
             }),
@@ -1100,6 +1139,7 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
                 fromUserId: true,
                 toUserId: true,
                 amountPaise: true,
+                archiveBatchId: true,
               },
               orderBy: [{ settledOn: 'asc' }, { createdAt: 'asc' }],
             }),
@@ -1112,9 +1152,9 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
             }),
           ]);
 
-        const archivedCheck = partitionArchivedSettlementsByContext({
-          baseExpenses: archivedExpenses,
-          baseSettlements: [],
+        const archivedCheck = partitionArchivedSettlementsByArchiveBatch({
+          cohortExpenses: archivedExpenses,
+          liveSettlements: [],
           archivedSettlements,
         });
 
@@ -1152,6 +1192,7 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
             data: {
               deletedAt: input.now,
               deletedBy: input.actorUserId,
+              archiveBatchId: null,
               version: { increment: 1 },
             },
           });

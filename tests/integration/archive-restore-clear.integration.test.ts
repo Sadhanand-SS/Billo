@@ -958,4 +958,352 @@ describe('Batch 3 PostgreSQL Archive, Restore, Clear & Guard compliance (§6.9, 
       expect(await netsOf(groupId, owner.id)).toEqual({ [owner.id]: 0, [bharat.id]: 0 });
     }
   });
+
+  it('voids S1 conservatively on Restore All when E1 is deleted, settled, or edited and unrelated E3 recreates debt', async () => {
+    // Variant 1: Archive E1 + S1 -> Restore E1 -> Delete E1 -> Create unrelated E3 -> Restore All voids S1 cleanly
+    {
+      const { groupId, owner, members } = await seedGroupWithMembers(['Asha', 'Bharat']);
+      const bharat = members[1]!;
+
+      const e1 = await testRepos.expenses.createExpense({
+        groupId,
+        actorUserId: owner.id,
+        payerUserId: owner.id,
+        amountPaise: 100_000,
+        expenseDate: '2026-12-15',
+        category: 'FOOD_AND_DRINKS',
+        description: 'E1 archived',
+        splitMethod: 'EQUAL',
+        splits: buildEqualSplits(100_000, [owner.id, bharat.id]),
+        requestId: uuid(),
+      });
+      if (!e1.ok) throw new Error('e1');
+      const s1 = await testRepos.settlements.createSettlement({
+        groupId,
+        actorUserId: bharat.id,
+        fromUserId: bharat.id,
+        toUserId: owner.id,
+        amountPaise: 50_000,
+        settledOn: '2026-12-15',
+        note: 'S1 for E1',
+        idempotencyKey: uuid(),
+        confirmDuplicate: false,
+        now: NOW,
+        requestId: uuid(),
+      });
+      if (!s1.ok) throw new Error('s1');
+
+      await testRepos.expenses.archiveAllExpenses({
+        groupId,
+        actorUserId: owner.id,
+        now: NOW,
+        requestId: uuid(),
+      });
+      await testRepos.expenses.unarchiveExpense({
+        groupId,
+        expenseId: e1.data.id,
+        actorUserId: owner.id,
+        requestId: uuid(),
+      });
+      const del = await testRepos.expenses.deleteExpense({
+        groupId,
+        expenseId: e1.data.id,
+        expectedVersion: 3,
+        actorUserId: owner.id,
+        now: NOW,
+        requestId: uuid(),
+      });
+      expect(del.ok).toBe(true);
+
+      // Unrelated expense E3 recreates identical ₹500 Bharat -> Asha debt
+      const e3 = await testRepos.expenses.createExpense({
+        groupId,
+        actorUserId: owner.id,
+        payerUserId: owner.id,
+        amountPaise: 100_000,
+        expenseDate: '2026-12-16',
+        category: 'TRAVEL',
+        description: 'E3 unrelated cab',
+        splitMethod: 'EQUAL',
+        splits: buildEqualSplits(100_000, [owner.id, bharat.id]),
+        requestId: uuid(),
+      });
+      expect(e3.ok).toBe(true);
+      expect(await netsOf(groupId, owner.id)).toEqual({ [owner.id]: 50_000, [bharat.id]: -50_000 });
+
+      const restored = await testRepos.expenses.unarchiveAllExpenses({
+        groupId,
+        actorUserId: owner.id,
+        now: NOW,
+        requestId: uuid(),
+      });
+      expect(restored).toEqual({
+        ok: true,
+        data: {
+          restoredCount: 0,
+          restoredSettlementCount: 0,
+          voidedOrphanedSettlementCount: 1,
+        },
+      });
+      // E3 debt MUST remain completely unpaid; S1 is preserved as voided with audit history
+      expect(await netsOf(groupId, owner.id)).toEqual({ [owner.id]: 50_000, [bharat.id]: -50_000 });
+
+      const s1Row = await prisma.settlement.findUnique({ where: { id: s1.data.id } });
+      expect(s1Row?.archivedAt).toBeNull();
+      expect(s1Row?.archiveBatchId).toBeNull();
+      expect(s1Row?.voidedAt).not.toBeNull();
+      expect(s1Row?.voidReason).toContain('Voided automatically on restore');
+
+      const audits = await prisma.auditEvent.findMany({
+        where: { groupId, entityId: s1.data.id, action: 'SETTLEMENT_VOIDED' },
+      });
+      expect(audits).toHaveLength(1);
+    }
+
+    // Variant 2: Archive E1 + S1 -> Restore E1 -> Settle E1 with S2 -> Reverse E_rev+S3 -> Create E3 -> Restore All voids S1
+    {
+      const { groupId, owner, members } = await seedGroupWithMembers(['Asha', 'Bharat']);
+      const bharat = members[1]!;
+
+      const e1 = await testRepos.expenses.createExpense({
+        groupId,
+        actorUserId: owner.id,
+        payerUserId: owner.id,
+        amountPaise: 100_000,
+        expenseDate: '2026-12-15',
+        category: 'FOOD_AND_DRINKS',
+        description: 'E1',
+        splitMethod: 'EQUAL',
+        splits: buildEqualSplits(100_000, [owner.id, bharat.id]),
+        requestId: uuid(),
+      });
+      if (!e1.ok) throw new Error('e1');
+      const s1 = await testRepos.settlements.createSettlement({
+        groupId,
+        actorUserId: bharat.id,
+        fromUserId: bharat.id,
+        toUserId: owner.id,
+        amountPaise: 50_000,
+        settledOn: '2026-12-15',
+        note: 'S1 original',
+        idempotencyKey: uuid(),
+        confirmDuplicate: false,
+        now: NOW,
+        requestId: uuid(),
+      });
+      if (!s1.ok) throw new Error('s1');
+
+      await testRepos.expenses.archiveAllExpenses({
+        groupId,
+        actorUserId: owner.id,
+        now: NOW,
+        requestId: uuid(),
+      });
+      await testRepos.expenses.unarchiveExpense({
+        groupId,
+        expenseId: e1.data.id,
+        actorUserId: owner.id,
+        requestId: uuid(),
+      });
+
+      // Settle E1 via S2
+      await testRepos.settlements.createSettlement({
+        groupId,
+        actorUserId: bharat.id,
+        fromUserId: bharat.id,
+        toUserId: owner.id,
+        amountPaise: 50_000,
+        settledOn: '2026-12-15',
+        note: 'S2 for E1',
+        idempotencyKey: uuid(),
+        confirmDuplicate: false,
+        now: NOW,
+        requestId: uuid(),
+      });
+      // Also record an unrelated reverse expense E_rev + S3 (tests S3 cannot cancel S2 inside batch capacity)
+      await testRepos.expenses.createExpense({
+        groupId,
+        actorUserId: bharat.id,
+        payerUserId: bharat.id,
+        amountPaise: 100_000,
+        expenseDate: '2026-12-15',
+        category: 'OTHER',
+        description: 'E_rev',
+        splitMethod: 'EQUAL',
+        splits: buildEqualSplits(100_000, [owner.id, bharat.id]),
+        requestId: uuid(),
+      });
+      await testRepos.settlements.createSettlement({
+        groupId,
+        actorUserId: owner.id,
+        fromUserId: owner.id,
+        toUserId: bharat.id,
+        amountPaise: 50_000,
+        settledOn: '2026-12-15',
+        note: 'S3 for E_rev',
+        idempotencyKey: uuid(),
+        confirmDuplicate: false,
+        now: NOW,
+        requestId: uuid(),
+      });
+      // Create unrelated E3 creating +₹500 / -₹500 debt again
+      await testRepos.expenses.createExpense({
+        groupId,
+        actorUserId: owner.id,
+        payerUserId: owner.id,
+        amountPaise: 100_000,
+        expenseDate: '2026-12-16',
+        category: 'TRAVEL',
+        description: 'E3 unrelated',
+        splitMethod: 'EQUAL',
+        splits: buildEqualSplits(100_000, [owner.id, bharat.id]),
+        requestId: uuid(),
+      });
+      expect(await netsOf(groupId, owner.id)).toEqual({ [owner.id]: 50_000, [bharat.id]: -50_000 });
+
+      const restored = await testRepos.expenses.unarchiveAllExpenses({
+        groupId,
+        actorUserId: owner.id,
+        now: NOW,
+        requestId: uuid(),
+      });
+      expect(restored).toEqual({
+        ok: true,
+        data: {
+          restoredCount: 0,
+          restoredSettlementCount: 0,
+          voidedOrphanedSettlementCount: 1,
+        },
+      });
+      expect(await netsOf(groupId, owner.id)).toEqual({ [owner.id]: 50_000, [bharat.id]: -50_000 });
+
+      const s1Row = await prisma.settlement.findUnique({ where: { id: s1.data.id } });
+      expect(s1Row?.voidedAt).not.toBeNull();
+    }
+
+    // Variant 3: Archive B1 (E1+S1) -> Create E3+S3 -> Archive B2 -> Restore E1 & edit E1 -> Restore All voids S1, restores B2 (E3+S3)
+    {
+      const { groupId, owner, members } = await seedGroupWithMembers(['Asha', 'Bharat']);
+      const bharat = members[1]!;
+
+      const e1 = await testRepos.expenses.createExpense({
+        groupId,
+        actorUserId: owner.id,
+        payerUserId: owner.id,
+        amountPaise: 100_000,
+        expenseDate: '2026-12-15',
+        category: 'FOOD_AND_DRINKS',
+        description: 'E1 batch 1',
+        splitMethod: 'EQUAL',
+        splits: buildEqualSplits(100_000, [owner.id, bharat.id]),
+        requestId: uuid(),
+      });
+      if (!e1.ok) throw new Error('e1');
+      const s1 = await testRepos.settlements.createSettlement({
+        groupId,
+        actorUserId: bharat.id,
+        fromUserId: bharat.id,
+        toUserId: owner.id,
+        amountPaise: 50_000,
+        settledOn: '2026-12-15',
+        note: 'S1 batch 1',
+        idempotencyKey: uuid(),
+        confirmDuplicate: false,
+        now: NOW,
+        requestId: uuid(),
+      });
+      if (!s1.ok) throw new Error('s1');
+      await testRepos.expenses.archiveAllExpenses({
+        groupId,
+        actorUserId: owner.id,
+        now: NOW,
+        requestId: uuid(),
+      });
+
+      const e3 = await testRepos.expenses.createExpense({
+        groupId,
+        actorUserId: owner.id,
+        payerUserId: owner.id,
+        amountPaise: 100_000,
+        expenseDate: '2026-12-16',
+        category: 'TRAVEL',
+        description: 'E3 batch 2',
+        splitMethod: 'EQUAL',
+        splits: buildEqualSplits(100_000, [owner.id, bharat.id]),
+        requestId: uuid(),
+      });
+      if (!e3.ok) throw new Error('e3');
+      const s3 = await testRepos.settlements.createSettlement({
+        groupId,
+        actorUserId: bharat.id,
+        fromUserId: bharat.id,
+        toUserId: owner.id,
+        amountPaise: 50_000,
+        settledOn: '2026-12-15',
+        note: 'S3 batch 2',
+        idempotencyKey: uuid(),
+        confirmDuplicate: true,
+        now: NOW,
+        requestId: uuid(),
+      });
+      if (!s3.ok) throw new Error('s3');
+      await testRepos.expenses.archiveAllExpenses({
+        groupId,
+        actorUserId: owner.id,
+        now: NOW,
+        requestId: uuid(),
+      });
+
+      // Single-restore E1 from B1 then edit it (clears E1 archiveBatchId conservatively)
+      await testRepos.expenses.unarchiveExpense({
+        groupId,
+        expenseId: e1.data.id,
+        actorUserId: owner.id,
+        requestId: uuid(),
+      });
+      const editedE1 = await testRepos.expenses.updateExpense({
+        groupId,
+        expenseId: e1.data.id,
+        expectedVersion: 3,
+        actorUserId: owner.id,
+        payerUserId: owner.id,
+        amountPaise: 40_000,
+        expenseDate: '2026-12-15',
+        category: 'FOOD_AND_DRINKS',
+        description: 'E1 edited smaller',
+        splitMethod: 'EQUAL',
+        splits: buildEqualSplits(40_000, [owner.id, bharat.id]),
+        requestId: uuid(),
+      });
+      expect(editedE1.ok).toBe(true);
+
+      const restoreBoth = await testRepos.expenses.unarchiveAllExpenses({
+        groupId,
+        actorUserId: owner.id,
+        now: NOW,
+        requestId: uuid(),
+      });
+      expect(restoreBoth).toEqual({
+        ok: true,
+        data: {
+          restoredCount: 1,
+          restoredSettlementCount: 1,
+          voidedOrphanedSettlementCount: 1,
+        },
+      });
+      // Only edited E1 remains open (+₹200 / -₹200); S1 is voided while B2 (E3 + S3) restored cleanly
+      expect(await netsOf(groupId, owner.id)).toEqual({ [owner.id]: 20_000, [bharat.id]: -20_000 });
+      const s1Row = await prisma.settlement.findUnique({ where: { id: s1.data.id } });
+      const s3Row = await prisma.settlement.findUnique({ where: { id: s3.data.id } });
+      expect(s1Row?.voidedAt).not.toBeNull();
+      expect(s3Row?.voidedAt).toBeNull();
+      expect(s3Row?.archivedAt).toBeNull();
+      expect(s3Row?.archiveBatchId).toBeNull();
+
+      // DB check constraint settlement_archive_batch_check blocks non-null archive_batch_id on non-archived settlement
+      await expect(
+        prisma.$executeRaw`UPDATE "settlement" SET "archive_batch_id" = gen_random_uuid() WHERE "id" = ${s3.data.id}::uuid`,
+      ).rejects.toThrow(/settlement_archive_batch_check/);
+    }
+  });
 });

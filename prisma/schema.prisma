@@ -334,14 +334,16 @@ model Expense {
   archiver    User?           @relation("ExpenseArchivedBy", fields: [archivedBy], references: [id], onDelete: Restrict)
   createdAt   DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt   DateTime        @updatedAt @map("updated_at") @db.Timestamptz(6)
-  deletedAt   DateTime?       @map("deleted_at") @db.Timestamptz(6)
-  archivedAt  DateTime?       @map("archived_at") @db.Timestamptz(6)
+  deletedAt      DateTime?       @map("deleted_at") @db.Timestamptz(6)
+  archivedAt     DateTime?       @map("archived_at") @db.Timestamptz(6)
+  archiveBatchId String?         @map("archive_batch_id") @db.Uuid
 
   splits ExpenseSplit[]
 
   @@unique([id, groupId])
   @@index([groupId, payerUserId])
   @@index([groupId, archivedAt])
+  @@index([groupId, archiveBatchId])
   @@map("expense")
 }
 
@@ -386,10 +388,12 @@ model Settlement {
   archivedAt     DateTime?    @map("archived_at") @db.Timestamptz(6)
   archivedBy     String?      @map("archived_by")
   archiver       User?        @relation("SettlementArchivedBy", fields: [archivedBy], references: [id], onDelete: Restrict)
+  archiveBatchId String?      @map("archive_batch_id") @db.Uuid
 
   @@unique([groupId, idempotencyKey])
   @@index([groupId, settledOn(sort: Desc)])
   @@index([groupId, archivedAt])
+  @@index([groupId, archiveBatchId])
   @@map("settlement")
 }
 

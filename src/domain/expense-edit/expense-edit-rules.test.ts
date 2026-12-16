@@ -9,6 +9,7 @@ import {
   checkClearAllPreconditions,
   checkFormerMemberInvariant,
   computeExpenseEffectDelta,
+  partitionArchivedSettlementsByArchiveBatch,
   partitionArchivedSettlementsByContext,
 } from './expense-edit-rules';
 
@@ -356,5 +357,61 @@ describe('expense edit & delete domain rules (§7.4 X1-X6, INV-11, OD-2a)', () =
         archivedSettlements: [s1, s2],
       }),
     ).toEqual({ restorable: [s1], orphaned: [s2] });
+  });
+
+  it('partitions by archiveBatchId strictly excluding unrelated E3 and reverse live settlements', () => {
+    const s1 = {
+      id: 's1',
+      archiveBatchId: 'batch-1',
+      fromUserId: 'bharat',
+      toUserId: 'asha',
+      amountPaise: 50_000,
+    };
+    const sNull = {
+      id: 's-null',
+      archiveBatchId: null,
+      fromUserId: 'bharat',
+      toUserId: 'asha',
+      amountPaise: 50_000,
+    };
+    const s3 = {
+      id: 's3',
+      archiveBatchId: 'batch-2',
+      fromUserId: 'bharat',
+      toUserId: 'asha',
+      amountPaise: 50_000,
+    };
+
+    // Unrelated E3 (batch null or batch-2) must never justify batch-1 S1
+    expect(
+      partitionArchivedSettlementsByArchiveBatch({
+        cohortExpenses: [{ ...e1Baseline, archiveBatchId: 'batch-2' }],
+        liveSettlements: [],
+        archivedSettlements: [s1, sNull],
+      }),
+    ).toEqual({ restorable: [], orphaned: [s1, sNull] });
+
+    // Batch-1 settled by S2 + reverse S3 + unrelated E3 -> S3 must not cancel S2; S1 still voided
+    const sReverse: LedgerSettlementInput = {
+      fromUserId: 'asha',
+      toUserId: 'bharat',
+      amountPaise: 50_000,
+    };
+    expect(
+      partitionArchivedSettlementsByArchiveBatch({
+        cohortExpenses: [{ ...e1Baseline, archiveBatchId: 'batch-1' }],
+        liveSettlements: [s1Settlement, sReverse],
+        archivedSettlements: [s1],
+      }),
+    ).toEqual({ restorable: [], orphaned: [s1] });
+
+    // Multi-batch isolation: batch-1 orphaned (E1 gone), batch-2 (E3 + S3) restored cleanly
+    expect(
+      partitionArchivedSettlementsByArchiveBatch({
+        cohortExpenses: [{ ...e1Baseline, archiveBatchId: 'batch-2' }],
+        liveSettlements: [],
+        archivedSettlements: [s1, s3],
+      }),
+    ).toEqual({ restorable: [s3], orphaned: [s1] });
   });
 });

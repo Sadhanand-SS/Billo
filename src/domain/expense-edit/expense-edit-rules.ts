@@ -116,12 +116,17 @@ export type ArchivedSettlementPartition<T extends LedgerSettlementInput> = {
   orphaned: T[];
 };
 
+export type BatchArchivedExpenseInput = LedgerExpenseInput & {
+  archiveBatchId: string | null;
+};
+
+export type BatchArchivedSettlementInput = LedgerSettlementInput & {
+  archiveBatchId: string | null;
+};
+
 /**
- * Classifies archived settlements into:
- * - `restorable`: settlements whose payer->payee direction and amount fit within the remaining
- *   debt capacity of `baseExpenses` minus `baseSettlements` (in chronological order),
- * - `orphaned`: settlements whose underlying expense debt was deleted, voided, or already settled
- *   elsewhere, so restoring them would invent negative/reversed balances without expense backing.
+ * Classifies archived settlements into `restorable` vs `orphaned` against a single
+ * set of backing expenses (`baseExpenses`) minus `baseSettlements`.
  */
 export function partitionArchivedSettlementsByContext<T extends LedgerSettlementInput>(params: {
   baseExpenses: readonly LedgerExpenseInput[];
@@ -141,6 +146,82 @@ export function partitionArchivedSettlementsByContext<T extends LedgerSettlement
       restorable.push(s);
       runningNets.set(s.fromUserId, toPaise(payerNet + s.amountPaise));
       runningNets.set(s.toUserId, toPaise(payeeNet - s.amountPaise));
+    } else {
+      orphaned.push(s);
+    }
+  }
+
+  return { restorable, orphaned };
+}
+
+/**
+ * Conservative batch-isolated restoration rule:
+ * Only unmodified, non-deleted expenses that share an archived settlement's `archiveBatchId`
+ * (`cohortExpenses`) can justify restoring that settlement. Unrelated post-archive expenses
+ * (e.g. E3) are excluded. Post-archive live settlements (`liveSettlements`) reduce remaining
+ * debt in their own direction (clamped by `maxSettlementAllowedPaise`) so reverse-direction
+ * settlements on unrelated expenses cannot cancel `S2` or manufacture fake capacity.
+ */
+export function partitionArchivedSettlementsByArchiveBatch<
+  T extends BatchArchivedSettlementInput,
+>(params: {
+  cohortExpenses: readonly BatchArchivedExpenseInput[];
+  liveSettlements: readonly LedgerSettlementInput[];
+  archivedSettlements: readonly T[];
+}): ArchivedSettlementPartition<T> {
+  const expensesByBatch = new Map<string, LedgerExpenseInput[]>();
+  for (const exp of params.cohortExpenses) {
+    if (!exp.archiveBatchId) continue;
+    const list = expensesByBatch.get(exp.archiveBatchId);
+    if (list) {
+      list.push(exp);
+    } else {
+      expensesByBatch.set(exp.archiveBatchId, [exp]);
+    }
+  }
+
+  const runningNetsByBatch = new Map<string, Map<string, ReturnType<typeof toPaise>>>();
+  for (const s of params.archivedSettlements) {
+    if (!s.archiveBatchId || runningNetsByBatch.has(s.archiveBatchId)) continue;
+    const batchExpenses = expensesByBatch.get(s.archiveBatchId) ?? [];
+    const batchNets = new Map(computeNetBalances(batchExpenses, []));
+
+    for (const ls of params.liveSettlements) {
+      const payerNet = batchNets.get(ls.fromUserId) ?? toPaise(0);
+      const payeeNet = batchNets.get(ls.toUserId) ?? toPaise(0);
+      const cap = maxSettlementAllowedPaise(payerNet, payeeNet);
+      const applied = Math.min(ls.amountPaise, cap);
+      if (applied > 0) {
+        batchNets.set(ls.fromUserId, toPaise(payerNet + applied));
+        batchNets.set(ls.toUserId, toPaise(payeeNet - applied));
+      }
+    }
+
+    runningNetsByBatch.set(s.archiveBatchId, batchNets);
+  }
+
+  const restorable: T[] = [];
+  const orphaned: T[] = [];
+
+  for (const s of params.archivedSettlements) {
+    if (!s.archiveBatchId) {
+      orphaned.push(s);
+      continue;
+    }
+    const batchNets = runningNetsByBatch.get(s.archiveBatchId);
+    if (!batchNets) {
+      orphaned.push(s);
+      continue;
+    }
+
+    const payerNet = batchNets.get(s.fromUserId) ?? toPaise(0);
+    const payeeNet = batchNets.get(s.toUserId) ?? toPaise(0);
+    const maxAllowed = maxSettlementAllowedPaise(payerNet, payeeNet);
+
+    if (s.amountPaise > 0 && maxAllowed >= s.amountPaise) {
+      restorable.push(s);
+      batchNets.set(s.fromUserId, toPaise(payerNet + s.amountPaise));
+      batchNets.set(s.toUserId, toPaise(payeeNet - s.amountPaise));
     } else {
       orphaned.push(s);
     }

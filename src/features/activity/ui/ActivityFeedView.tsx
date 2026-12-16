@@ -40,6 +40,8 @@ const ACTION_LABELS: Record<ActivityAuditAction, string> = {
   EXPENSE_CREATED: 'Expense added',
   EXPENSE_UPDATED: 'Expense edited',
   EXPENSE_DELETED: 'Expense deleted',
+  EXPENSES_ARCHIVED: 'Expenses archived',
+  EXPENSES_RESTORED: 'Expenses restored',
   SETTLEMENT_CREATED: 'Settlement recorded',
   SETTLEMENT_VOIDED: 'Settlement voided',
 };
@@ -76,6 +78,28 @@ function describeActivity(item: SerializedActivityItem, currentUserId: string): 
       const desc = typeof before.description === 'string' ? before.description : 'an expense';
       const amt = typeof before.amountPaise === 'number' ? formatINR(before.amountPaise) : '';
       return `${actor} deleted "${desc}"${amt ? ` (${amt})` : ''}`;
+    }
+    case 'EXPENSES_ARCHIVED': {
+      const expCount = typeof after.archivedCount === 'number' ? after.archivedCount : 0;
+      const setCount =
+        typeof after.archivedSettlementCount === 'number' ? after.archivedSettlementCount : 0;
+      const parts = [`${expCount} ${expCount === 1 ? 'expense' : 'expenses'}`];
+      if (setCount > 0) {
+        parts.push(`${setCount} ${setCount === 1 ? 'settlement' : 'settlements'}`);
+      }
+      return `${actor} archived ${parts.join(' and ')}`;
+    }
+    case 'EXPENSES_RESTORED': {
+      if (after.singleRestore === true && typeof after.description === 'string') {
+        return `${actor} restored "${after.description}" from archive`;
+      }
+      const expCount = typeof after.restoredCount === 'number' ? after.restoredCount : 0;
+      const setCount =
+        typeof after.restoredSettlementCount === 'number' ? after.restoredSettlementCount : 0;
+      const parts: string[] = [];
+      if (expCount > 0) parts.push(`${expCount} ${expCount === 1 ? 'expense' : 'expenses'}`);
+      if (setCount > 0) parts.push(`${setCount} ${setCount === 1 ? 'settlement' : 'settlements'}`);
+      return `${actor} restored ${parts.length > 0 ? parts.join(' and ') : 'archived records'}`;
     }
     case 'SETTLEMENT_CREATED': {
       const fromId = typeof after.fromUserId === 'string' ? after.fromUserId : '';

@@ -166,7 +166,7 @@ describe('expense edit & delete domain rules (§7.4 X1-X6, INV-11, OD-2a)', () =
     }
   });
 
-  it('RC-02 step 1 & RC-04: clear-all preconditions refuse stale counts, any archived expenses, empty groups, and unsettled nets', () => {
+  it('RC-02 step 2 & RC-04: clear-all preconditions handle stale counts, settled active+archived groups, reset checks, and unsettled nets', () => {
     const zeroNets = new Map([
       ['asha', 0],
       ['bharat', 0],
@@ -199,7 +199,7 @@ describe('expense edit & delete domain rules (§7.4 X1-X6, INV-11, OD-2a)', () =
       }),
     ).toMatchObject({ allowed: false, code: 'STALE_VERSION' });
 
-    // RC-02 step 1: Any archived expense blocks clearing even if active expenses are settled
+    // RC-02 step 2: Settled active expenses MAY be cleared even when archived expenses exist
     expect(
       checkClearAllPreconditions({
         activeExpenseCount: 1,
@@ -209,9 +209,9 @@ describe('expense edit & delete domain rules (§7.4 X1-X6, INV-11, OD-2a)', () =
         expectedLiveSettlements: 1,
         netsBefore: zeroNets,
       }),
-    ).toMatchObject({ allowed: false, code: 'VALIDATION_FAILED' });
+    ).toEqual({ allowed: true });
 
-    // Even when active=0 and liveSettlements=1, archived expenses block clearing
+    // When only archived expenses remain (active=0), clearing / resetting settlements is refused
     expect(
       checkClearAllPreconditions({
         activeExpenseCount: 0,

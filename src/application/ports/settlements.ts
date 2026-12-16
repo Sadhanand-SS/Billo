@@ -16,6 +16,7 @@ export type SettlementItem = {
   voidedBy: string | null;
   voidedByName: string | null;
   voidReason: string | null;
+  archivedAt: Date | null;
 };
 
 export type CreateSettlementInput = {

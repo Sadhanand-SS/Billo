@@ -14,6 +14,7 @@ import {
 } from '@/domain/analytics/analytics';
 import { computeLedger } from '@/domain/ledger/compute-ledger';
 import { prisma } from '@/infrastructure/db/prisma';
+import { LIVE_EXPENSE_WHERE, LIVE_SETTLEMENT_WHERE } from '@/infrastructure/db/live-filters';
 
 function utcDateToDateString(date: Date): string {
   return date.toISOString().slice(0, 10);
@@ -74,7 +75,7 @@ export class PrismaAnalyticsRepository implements AnalyticsRepositoryPort {
         orderBy: [{ status: 'asc' }, { user: { name: 'asc' } }],
       }),
       prisma.expense.findMany({
-        where: { groupId: { in: targetGroupIds }, deletedAt: null },
+        where: { groupId: { in: targetGroupIds }, ...LIVE_EXPENSE_WHERE },
         select: {
           id: true,
           groupId: true,
@@ -87,7 +88,7 @@ export class PrismaAnalyticsRepository implements AnalyticsRepositoryPort {
         orderBy: { expenseDate: 'asc' },
       }),
       prisma.settlement.findMany({
-        where: { groupId: { in: targetGroupIds }, voidedAt: null },
+        where: { groupId: { in: targetGroupIds }, ...LIVE_SETTLEMENT_WHERE },
         select: {
           id: true,
           groupId: true,

@@ -430,10 +430,19 @@ export function GroupDetailView({
           activeMembers={activeMembers.map((m) => ({ userId: m.userId, name: m.name }))}
           allMembers={group.members.map((m) => ({ userId: m.userId, name: m.name }))}
           canMutate={isActive && !isArchived}
+          isOwner={isOwner}
           todayIst={todayIst}
           initialData={initialExpenses}
           refreshSignal={ledger?.latestAuditEventId}
-          liveSettlementCount={settlements.filter((s) => s.voidedAt === null).length}
+          liveSettlementCount={
+            settlements.filter((s) => s.voidedAt === null && s.archivedAt === null).length
+          }
+          archivedSettlementCount={
+            settlements.filter((s) => s.voidedAt === null && s.archivedAt !== null).length
+          }
+          openBalancePaise={
+            ledger?.members.reduce((sum, m) => (m.netPaise > 0 ? sum + m.netPaise : sum), 0) ?? 0
+          }
           hasUnsettledBalances={Boolean(ledger?.members.some((m) => m.netPaise !== 0))}
           onFeedback={(severity, message) => setFeedback({ severity, message })}
           onGoToMembers={() => {

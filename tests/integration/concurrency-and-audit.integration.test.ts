@@ -237,12 +237,12 @@ describe('PostgreSQL concurrency locks, idempotency, audit trail, and Batch 1 se
     expect(await prisma.auditEvent.count({ where: { groupId, action: 'MEMBER_JOINED' } })).toBe(1);
   });
 
-  it('RC-02 step 1 & RC-04: refuses clearAll when archived expenses exist or expected counts mismatch, with 0 writes', async () => {
+  it('RC-02 step 2 & RC-04: rejects stale expected counts, clears settled active rows safely with archived history preserved', async () => {
     const { groupId, owner, members } = await seedGroupWithMembers(['Asha', 'Bharat']);
     const bharat = members[1]!;
     const now = new Date('2026-12-15T12:00:00Z');
 
-    // E1 (₹1,000), archive it; E2 (₹600); S1 (₹800) => net balances are 0 across all rows
+    // E1 (₹1,000) settled by S1 (₹500) -> archived together
     const e1 = await testRepos.expenses.createExpense({
       groupId,
       actorUserId: owner.id,
@@ -256,8 +256,28 @@ describe('PostgreSQL concurrency locks, idempotency, audit trail, and Batch 1 se
       requestId: uuid(),
     });
     expect(e1.ok).toBe(true);
-    await testRepos.expenses.archiveAllExpenses({ groupId, actorUserId: owner.id, now });
+    const s1 = await testRepos.settlements.createSettlement({
+      groupId,
+      actorUserId: bharat.id,
+      fromUserId: bharat.id,
+      toUserId: owner.id,
+      amountPaise: 50_000,
+      settledOn: '2026-12-15',
+      note: 'Settle E1',
+      idempotencyKey: uuid(),
+      confirmDuplicate: false,
+      now,
+      requestId: uuid(),
+    });
+    expect(s1.ok).toBe(true);
+    await testRepos.expenses.archiveAllExpenses({
+      groupId,
+      actorUserId: owner.id,
+      now,
+      requestId: uuid(),
+    });
 
+    // E2 (₹600) settled by S2 (₹300)
     const e2 = await testRepos.expenses.createExpense({
       groupId,
       actorUserId: owner.id,
@@ -272,20 +292,20 @@ describe('PostgreSQL concurrency locks, idempotency, audit trail, and Batch 1 se
     });
     expect(e2.ok).toBe(true);
 
-    const s1 = await testRepos.settlements.createSettlement({
+    const s2 = await testRepos.settlements.createSettlement({
       groupId,
       actorUserId: bharat.id,
       fromUserId: bharat.id,
       toUserId: owner.id,
-      amountPaise: 80_000,
+      amountPaise: 30_000,
       settledOn: '2026-12-15',
-      note: 'Full repay',
+      note: 'Settle E2',
       idempotencyKey: uuid(),
       confirmDuplicate: false,
       now,
       requestId: uuid(),
     });
-    expect(s1.ok).toBe(true);
+    expect(s2.ok).toBe(true);
 
     const auditsBefore = await prisma.auditEvent.count({ where: { groupId } });
 
@@ -298,19 +318,32 @@ describe('PostgreSQL concurrency locks, idempotency, audit trail, and Batch 1 se
       requestId: uuid(),
     });
     expect(staleClear).toMatchObject({ ok: false, code: 'STALE_VERSION' });
+    expect(await prisma.auditEvent.count({ where: { groupId } })).toBe(auditsBefore);
 
-    // RC-02 step 1 matching counts, but archived expense exists -> must refuse without voiding settlement
-    const archivedBlock = await testRepos.expenses.clearAllExpenses({
+    // RC-02 step 2: clears live E2 + voids live S2, preserves archived E1 + S1, nets stay 0
+    const cleared = await testRepos.expenses.clearAllExpenses({
       groupId,
       actorUserId: owner.id,
       expected: { activeExpenses: 1, liveSettlements: 1 },
       now,
       requestId: uuid(),
     });
-    expect(archivedBlock).toMatchObject({ ok: false, code: 'VALIDATION_FAILED' });
+    expect(cleared).toMatchObject({
+      ok: true,
+      data: { clearedCount: 1, voidedSettlementCount: 1 },
+    });
+    expect(await netsOf(groupId, owner.id)).toEqual({ [owner.id]: 0, [bharat.id]: 0 });
 
-    expect(await prisma.auditEvent.count({ where: { groupId } })).toBe(auditsBefore);
-    expect(await prisma.settlement.count({ where: { groupId, voidedAt: null } })).toBe(1);
-    expect(await prisma.expense.count({ where: { groupId, deletedAt: null } })).toBe(2);
+    // Archived E1 + S1 remain restorable and return 0 nets
+    const restored = await testRepos.expenses.unarchiveAllExpenses({
+      groupId,
+      actorUserId: owner.id,
+      requestId: uuid(),
+    });
+    expect(restored).toMatchObject({
+      ok: true,
+      data: { restoredCount: 1, restoredSettlementCount: 1 },
+    });
+    expect(await netsOf(groupId, owner.id)).toEqual({ [owner.id]: 0, [bharat.id]: 0 });
   });
 });

@@ -123,7 +123,9 @@ export function BalancesTabPanel({
     });
   }
 
-  const hasActiveSettlements = settlements.some((s) => s.voidedAt === null);
+  const hasActiveSettlements = settlements.some(
+    (s) => s.voidedAt === null && s.archivedAt === null,
+  );
   const hasAnyNonZeroNet = Boolean(ledger?.members.some((m) => m.netPaise !== 0));
 
   if (!ledger || (ledger.totalSpendingPaise === 0 && settlements.length === 0 && !hasAnyNonZeroNet)) {
@@ -590,6 +592,8 @@ export function BalancesTabPanel({
           <Stack divider={<Divider sx={{ borderColor: billoVars.color.border.subtle }} />} spacing={1.25}>
             {settlements.map((item) => {
               const isVoided = item.voidedAt !== null;
+              const isArchivedSettlement = item.archivedAt !== null;
+              const isInactive = isVoided || isArchivedSettlement;
               const isParty =
                 item.fromUserId === currentUserId || item.toUserId === currentUserId;
               return (
@@ -608,7 +612,7 @@ export function BalancesTabPanel({
                         fontWeight={600}
                         sx={{
                           textDecoration: isVoided ? 'line-through' : 'none',
-                          color: isVoided
+                          color: isInactive
                             ? billoVars.color.text.secondary
                             : billoVars.color.text.primary,
                         }}
@@ -621,6 +625,16 @@ export function BalancesTabPanel({
                         <Chip
                           size="small"
                           label="Voided"
+                          sx={{
+                            bgcolor: `color-mix(in srgb, ${billoVars.color.surface.raised} 42%, transparent)`,
+                            border: `1px solid ${billoVars.color.glass.border}`,
+                            color: billoVars.color.text.secondary,
+                          }}
+                        />
+                      ) : isArchivedSettlement ? (
+                        <Chip
+                          size="small"
+                          label="Archived"
                           sx={{
                             bgcolor: `color-mix(in srgb, ${billoVars.color.surface.raised} 42%, transparent)`,
                             border: `1px solid ${billoVars.color.glass.border}`,
@@ -653,14 +667,14 @@ export function BalancesTabPanel({
                       sx={{
                         fontVariantNumeric: 'tabular-nums',
                         textDecoration: isVoided ? 'line-through' : 'none',
-                        color: isVoided
+                        color: isInactive
                           ? billoVars.color.text.secondary
                           : billoVars.color.text.primary,
                       }}
                     >
                       {formatINR(item.amountPaise)}
                     </Typography>
-                    {!isVoided && canMutate && isParty ? (
+                    {!isInactive && canMutate && isParty ? (
                       <Button
                         size="small"
                         color="error"

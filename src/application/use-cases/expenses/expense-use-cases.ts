@@ -306,7 +306,7 @@ export function createExpenseUseCases(deps: ExpenseUseCaseDeps) {
     async archiveAllExpenses(input: {
       groupId: string;
       headers: Headers;
-    }): Promise<ActionResult<{ archivedCount: number }>> {
+    }): Promise<ActionResult<{ archivedCount: number; archivedSettlementCount: number }>> {
       const requestId = deps.ids.nextId();
       const now = deps.clock.now();
       const session = await deps.authProvider.getSession(input.headers);
@@ -321,6 +321,7 @@ export function createExpenseUseCases(deps: ExpenseUseCaseDeps) {
         groupId: input.groupId,
         actorUserId: session.user.id,
         now,
+        requestId,
       });
 
       deps.logger.info({
@@ -339,6 +340,7 @@ export function createExpenseUseCases(deps: ExpenseUseCaseDeps) {
       expenseId: string;
       headers: Headers;
     }): Promise<ActionResult<{ id: string }>> {
+      const requestId = deps.ids.nextId();
       const session = await deps.authProvider.getSession(input.headers);
       if (!session) {
         return fail('UNAUTHENTICATED', 'Sign in to restore an expense.');
@@ -350,17 +352,29 @@ export function createExpenseUseCases(deps: ExpenseUseCaseDeps) {
         return fail('VALIDATION_FAILED', 'Invalid expense identifier.');
       }
 
-      return deps.expenseRepo.unarchiveExpense({
+      const result = await deps.expenseRepo.unarchiveExpense({
         groupId: input.groupId,
         expenseId: input.expenseId,
         actorUserId: session.user.id,
+        requestId,
       });
+
+      deps.logger.info({
+        requestId,
+        userId: session.user.id,
+        action: 'EXPENSE_RESTORE_ONE',
+        outcome: result.ok ? 'ok' : 'rejected',
+        ...(result.ok ? {} : { errorCode: result.code }),
+      });
+
+      return result;
     },
 
     async unarchiveAllExpenses(input: {
       groupId: string;
       headers: Headers;
-    }): Promise<ActionResult<{ restoredCount: number }>> {
+    }): Promise<ActionResult<{ restoredCount: number; restoredSettlementCount: number }>> {
+      const requestId = deps.ids.nextId();
       const session = await deps.authProvider.getSession(input.headers);
       if (!session) {
         return fail('UNAUTHENTICATED', 'Sign in to restore archived expenses.');
@@ -369,10 +383,21 @@ export function createExpenseUseCases(deps: ExpenseUseCaseDeps) {
         return fail('NOT_A_MEMBER', "This group isn't available to you.");
       }
 
-      return deps.expenseRepo.unarchiveAllExpenses({
+      const result = await deps.expenseRepo.unarchiveAllExpenses({
         groupId: input.groupId,
         actorUserId: session.user.id,
+        requestId,
       });
+
+      deps.logger.info({
+        requestId,
+        userId: session.user.id,
+        action: 'EXPENSE_RESTORE_ALL',
+        outcome: result.ok ? 'ok' : 'rejected',
+        ...(result.ok ? {} : { errorCode: result.code }),
+      });
+
+      return result;
     },
 
     async clearAllExpenses(input: {

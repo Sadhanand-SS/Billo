@@ -8,6 +8,7 @@ import type {
 import { computeLedger } from '@/domain/ledger/compute-ledger';
 import { type MembershipSnapshot, canViewGroup } from '@/domain/policies/group-policies';
 import { prisma } from '@/infrastructure/db/prisma';
+import { LIVE_EXPENSE_WHERE, LIVE_SETTLEMENT_WHERE } from '@/infrastructure/db/live-filters';
 
 export class PrismaLedgerRepository implements LedgerRepositoryPort {
   async getGroupLedger(
@@ -41,7 +42,7 @@ export class PrismaLedgerRepository implements LedgerRepositoryPort {
         orderBy: [{ status: 'asc' }, { user: { name: 'asc' } }],
       }),
       prisma.expense.findMany({
-        where: { groupId, deletedAt: null },
+        where: { groupId, ...LIVE_EXPENSE_WHERE },
         select: {
           payerUserId: true,
           amountPaise: true,
@@ -51,7 +52,7 @@ export class PrismaLedgerRepository implements LedgerRepositoryPort {
         },
       }),
       prisma.settlement.findMany({
-        where: { groupId, voidedAt: null },
+        where: { groupId, ...LIVE_SETTLEMENT_WHERE },
         select: {
           fromUserId: true,
           toUserId: true,
@@ -178,7 +179,7 @@ export class PrismaLedgerRepository implements LedgerRepositoryPort {
       prisma.expense.findMany({
         where: {
           groupId: { in: groupIds },
-          deletedAt: null,
+          ...LIVE_EXPENSE_WHERE,
         },
         select: {
           groupId: true,
@@ -192,7 +193,7 @@ export class PrismaLedgerRepository implements LedgerRepositoryPort {
       prisma.settlement.findMany({
         where: {
           groupId: { in: groupIds },
-          voidedAt: null,
+          ...LIVE_SETTLEMENT_WHERE,
         },
         select: {
           groupId: true,

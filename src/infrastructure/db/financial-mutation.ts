@@ -12,15 +12,18 @@ import {
   requireActiveMember,
 } from '@/domain/policies/group-policies';
 import { prisma } from '@/infrastructure/db/prisma';
+import { LIVE_EXPENSE_WHERE, LIVE_SETTLEMENT_WHERE } from '@/infrastructure/db/live-filters';
 
 export type FinancialAuditPayload = {
   action:
     | 'EXPENSE_CREATED'
     | 'EXPENSE_UPDATED'
     | 'EXPENSE_DELETED'
+    | 'EXPENSES_ARCHIVED'
+    | 'EXPENSES_RESTORED'
     | 'SETTLEMENT_CREATED'
     | 'SETTLEMENT_VOIDED';
-  entityType: 'EXPENSE' | 'SETTLEMENT';
+  entityType: 'GROUP' | 'EXPENSE' | 'SETTLEMENT';
   entityId: string;
   before: Prisma.InputJsonValue | null;
   after: Prisma.InputJsonValue | null;
@@ -46,7 +49,7 @@ export async function loadLiveGroupNetsInTx(
   const [expenses, settlements]: [LedgerExpenseInput[], LedgerSettlementInput[]] =
     await Promise.all([
       tx.expense.findMany({
-        where: { groupId, deletedAt: null },
+        where: { groupId, ...LIVE_EXPENSE_WHERE },
         select: {
           payerUserId: true,
           amountPaise: true,
@@ -56,7 +59,7 @@ export async function loadLiveGroupNetsInTx(
         },
       }),
       tx.settlement.findMany({
-        where: { groupId, voidedAt: null },
+        where: { groupId, ...LIVE_SETTLEMENT_WHERE },
         select: {
           fromUserId: true,
           toUserId: true,

@@ -61,13 +61,13 @@ function createExpenseHarness() {
       return ok({ expenses: [], totalPaise: 0, archivedExpenses: [], archivedTotalPaise: 0 });
     },
     async archiveAllExpenses() {
-      return ok({ archivedCount: stored.length });
+      return ok({ archivedCount: stored.length, archivedSettlementCount: 0 });
     },
     async unarchiveExpense(input) {
       return ok({ id: input.expenseId });
     },
     async unarchiveAllExpenses() {
-      return ok({ restoredCount: stored.length });
+      return ok({ restoredCount: stored.length, restoredSettlementCount: 0 });
     },
     async clearAllExpenses(input) {
       if (input.expected.activeExpenses !== stored.length || input.expected.liveSettlements !== 1) {
@@ -214,7 +214,7 @@ describe('Expense use-case wiring and BigInt aggregate guard (in-memory fake rep
     });
 
     const archived = await h.useCases.archiveAllExpenses({ groupId, headers: ashaHeaders });
-    expect(archived).toEqual({ ok: true, data: { archivedCount: 1 } });
+    expect(archived).toEqual({ ok: true, data: { archivedCount: 1, archivedSettlementCount: 0 } });
 
     const restoredOne = await h.useCases.unarchiveExpense({
       groupId,
@@ -224,7 +224,10 @@ describe('Expense use-case wiring and BigInt aggregate guard (in-memory fake rep
     expect(restoredOne).toEqual({ ok: true, data: { id: expenseId } });
 
     const restoredAll = await h.useCases.unarchiveAllExpenses({ groupId, headers: ashaHeaders });
-    expect(restoredAll).toEqual({ ok: true, data: { restoredCount: 1 } });
+    expect(restoredAll).toEqual({
+      ok: true,
+      data: { restoredCount: 1, restoredSettlementCount: 0 },
+    });
 
     const staleClear = await h.useCases.clearAllExpenses({
       groupId,

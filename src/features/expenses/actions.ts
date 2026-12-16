@@ -68,7 +68,12 @@ export type SerializedExpenseList = {
 export type SerializedExpenseAuditEntry = {
   id: string;
   occurredAt: string;
-  action: 'EXPENSE_CREATED' | 'EXPENSE_UPDATED' | 'EXPENSE_DELETED';
+  action:
+    | 'EXPENSE_CREATED'
+    | 'EXPENSE_UPDATED'
+    | 'EXPENSE_DELETED'
+    | 'EXPENSES_ARCHIVED'
+    | 'EXPENSES_RESTORED';
   actorUserId: string;
   actorName: string;
   before: ExpenseAuditSnapshot | null;
@@ -293,7 +298,7 @@ export async function listExpensesAction(
 
 export async function archiveAllExpensesAction(
   rawInput: unknown,
-): Promise<ActionResult<{ archivedCount: number }>> {
+): Promise<ActionResult<{ archivedCount: number; archivedSettlementCount: number }>> {
   const parsed = groupExpensesBulkSchema.safeParse(rawInput);
   if (!parsed.success) {
     return fail('VALIDATION_FAILED', 'Invalid group.');
@@ -336,7 +341,7 @@ export async function unarchiveExpenseAction(
 
 export async function unarchiveAllExpensesAction(
   rawInput: unknown,
-): Promise<ActionResult<{ restoredCount: number }>> {
+): Promise<ActionResult<{ restoredCount: number; restoredSettlementCount: number }>> {
   const parsed = groupExpensesBulkSchema.safeParse(rawInput);
   if (!parsed.success) {
     return fail('VALIDATION_FAILED', 'Invalid group.');

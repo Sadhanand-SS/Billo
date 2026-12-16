@@ -37,6 +37,7 @@ model User {
   archivedExpenses    Expense[]            @relation("ExpenseArchivedBy")
   createdSettlements  Settlement[]         @relation("SettlementCreatedBy")
   voidedSettlements   Settlement[]         @relation("SettlementVoidedBy")
+  archivedSettlements Settlement[]         @relation("SettlementArchivedBy")
   palettes            Palette[]            @relation("PaletteOwner")
 
   @@map("user")
@@ -169,6 +170,8 @@ enum AuditAction {
   EXPENSE_CREATED
   EXPENSE_UPDATED
   EXPENSE_DELETED
+  EXPENSES_ARCHIVED
+  EXPENSES_RESTORED
   SETTLEMENT_CREATED
   SETTLEMENT_VOIDED
 
@@ -380,9 +383,13 @@ model Settlement {
   voidedBy       String?      @map("voided_by")
   voider         User?        @relation("SettlementVoidedBy", fields: [voidedBy], references: [id], onDelete: Restrict)
   voidReason     String?      @map("void_reason") @db.VarChar(140)
+  archivedAt     DateTime?    @map("archived_at") @db.Timestamptz(6)
+  archivedBy     String?      @map("archived_by")
+  archiver       User?        @relation("SettlementArchivedBy", fields: [archivedBy], references: [id], onDelete: Restrict)
 
   @@unique([groupId, idempotencyKey])
   @@index([groupId, settledOn(sort: Desc)])
+  @@index([groupId, archivedAt])
   @@map("settlement")
 }
 

@@ -144,6 +144,7 @@ describe('PostgreSQL authorization matrix across roles (§13.3, §14.3)', () => 
         groupId,
         actorUserId: formerMember.id,
         now,
+        requestId: uuid(),
       }),
     ).toMatchObject({ ok: false, code: 'NOT_A_MEMBER' });
 

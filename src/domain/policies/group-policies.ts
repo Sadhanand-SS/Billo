@@ -40,6 +40,24 @@ export function canViewGroup(membership: MembershipSnapshot | null | undefined):
 }
 
 /**
+ * C-26 (DR-009 / RC-18): Only the active group owner may clear expenses or reset settlements.
+ */
+export function canClearGroup(actor: MembershipSnapshot | null | undefined): PolicyDecision {
+  const activeCheck = requireActiveMember(actor);
+  if (!activeCheck.allowed) {
+    return activeCheck;
+  }
+  if (activeCheck.membership.role !== 'OWNER') {
+    return {
+      allowed: false,
+      code: 'FORBIDDEN',
+      message: 'Only the group owner can clear this group.',
+    };
+  }
+  return { allowed: true };
+}
+
+/**
  * OD-3a (DR-003): Owner only, reversible, allowed only when every net balance is 0 paise.
  */
 export function canArchiveGroup(

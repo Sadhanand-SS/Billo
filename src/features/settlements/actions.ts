@@ -22,6 +22,7 @@ export type SerializedSettlementItem = {
   voidedBy: string | null;
   voidedByName: string | null;
   voidReason: string | null;
+  archivedAt: string | null;
 };
 
 export async function createSettlementAction(input: {

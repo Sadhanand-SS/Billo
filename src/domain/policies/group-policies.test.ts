@@ -6,6 +6,7 @@ import {
 import {
   type MembershipSnapshot,
   canArchiveGroup,
+  canClearGroup,
   canLeaveGroup,
   canRemoveMember,
   canRevokeInvitation,
@@ -49,6 +50,12 @@ describe('Group & membership domain policies (OD-3a, OD-9a, OD-10)', () => {
 
     expect(canUnarchiveGroup(member, true)).toMatchObject({ allowed: false, code: 'FORBIDDEN' });
     expect(canUnarchiveGroup(owner, true)).toEqual({ allowed: true });
+
+    expect(canClearGroup(owner)).toEqual({ allowed: true });
+    expect(canClearGroup(member)).toMatchObject({ allowed: false, code: 'FORBIDDEN' });
+    expect(canClearGroup(leftMember)).toMatchObject({ allowed: false, code: 'NOT_A_MEMBER' });
+    expect(canClearGroup(removedMember)).toMatchObject({ allowed: false, code: 'NOT_A_MEMBER' });
+    expect(canClearGroup(null)).toMatchObject({ allowed: false, code: 'NOT_A_MEMBER' });
   });
 
   it('enforces leave and removal rules including owner departure (OD-10)', () => {

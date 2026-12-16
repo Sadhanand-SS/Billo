@@ -36,6 +36,7 @@ import {
   EXPENSE_CATEGORY_LABELS,
   type ExpenseCategoryValue,
 } from '@/domain/expenses/categories';
+import { computeNetBalances } from '@/domain/ledger/net-balances';
 import { formatINR } from '@/domain/money/paise';
 import { formatBpAsPercent } from '@/domain/splits/split-engine';
 import {
@@ -47,8 +48,9 @@ import {
   unarchiveAllExpensesAction,
   unarchiveExpenseAction,
 } from '@/features/expenses/actions';
-import { billoGlassCardSx, billoGlassInsetSx, billoGlassSurfaceSx, billoVars } from '@/theme/mui/theme';
 import { computeExpensesBulkState } from '@/features/expenses/bulk-state';
+import { formatNetDeltaSummary } from '@/features/money/format-net-delta';
+import { billoGlassCardSx, billoGlassInsetSx, billoGlassSurfaceSx, billoVars } from '@/theme/mui/theme';
 import { type ActiveMemberOption, AddExpenseDialog } from './AddExpenseDialog';
 import { DeleteExpenseDialog } from './DeleteExpenseDialog';
 import { ExpenseHistoryDialog } from './ExpenseHistoryDialog';
@@ -89,10 +91,13 @@ export function ExpensesTabPanel({
   activeMembers,
   allMembers,
   canMutate,
+  isOwner = false,
   todayIst,
   initialData,
   refreshSignal,
   liveSettlementCount = 0,
+  archivedSettlementCount = 0,
+  openBalancePaise = 0,
   hasUnsettledBalances = false,
   onGoToMembers,
   onFeedback,
@@ -103,10 +108,13 @@ export function ExpensesTabPanel({
   activeMembers: ActiveMemberOption[];
   allMembers: ActiveMemberOption[];
   canMutate: boolean;
+  isOwner?: boolean;
   todayIst: string;
   initialData: SerializedExpenseList;
   refreshSignal?: string;
   liveSettlementCount?: number;
+  archivedSettlementCount?: number;
+  openBalancePaise?: number;
   hasUnsettledBalances?: boolean;
   onGoToMembers: () => void;
   onFeedback?: (severity: 'success' | 'error', message: string) => void;
@@ -142,6 +150,8 @@ export function ExpensesTabPanel({
   const [bulkError, setBulkError] = React.useState<string | null>(null);
   const [showArchived, setShowArchived] = React.useState(false);
   const [restoringId, setRestoringId] = React.useState<string | null>(null);
+  const [restoringCandidate, setRestoringCandidate] =
+    React.useState<SerializedExpenseItem | null>(null);
 
   const hasActiveFilters = Boolean(fromDate || toDate || category || memberUserId);
   const prevRefreshSignal = React.useRef(refreshSignal);
@@ -149,13 +159,15 @@ export function ExpensesTabPanel({
     groupActiveCount,
     groupActiveTotalPaise,
     hasGroupSettlements,
-    clearAllBlockedByArchived,
+    hasAnyArchived,
+    resetBlockedByArchived,
     clearAllBlockedByUnsettled,
     canResetOrphanedSettlements,
   } = computeExpensesBulkState({
     unfilteredActiveCount: initialData.expenses.length,
     unfilteredTotalPaise: initialData.totalPaise,
     unfilteredArchivedCount: initialData.archivedExpenses.length,
+    archivedSettlementCount,
     liveSettlementCount,
     hasUnsettledBalances,
   });
@@ -386,35 +398,37 @@ export function ExpensesTabPanel({
                 >
                   Archive all
                 </Button>
-                <Tooltip
-                  title={
-                    clearAllBlockedByArchived
-                      ? 'Restore archived expenses before clearing this group.'
-                      : clearAllBlockedByUnsettled
-                        ? 'Record settlements until all balances reach ₹0.00 before clearing expenses.'
-                        : canResetOrphanedSettlements
-                          ? 'Void leftover settlements so all group balances return to ₹0.00'
-                          : 'Clear settled expenses from this group'
-                  }
-                >
-                  <span>
-                    <Button
-                      variant="outlined"
-                      color="error"
-                      disabled={
-                        clearAllBlockedByArchived ||
-                        (!canResetOrphanedSettlements &&
-                          (groupActiveCount === 0 || clearAllBlockedByUnsettled)) ||
-                        bulkBusy
-                      }
-                      startIcon={<DeleteSweepOutlinedIcon />}
-                      onClick={() => openBulkDialog('CLEAR')}
-                      sx={{ minHeight: 44 }}
-                    >
-                      {canResetOrphanedSettlements ? 'Reset settlements' : 'Clear all'}
-                    </Button>
-                  </span>
-                </Tooltip>
+                {isOwner ? (
+                  <Tooltip
+                    title={
+                      resetBlockedByArchived
+                        ? 'Restore archived expenses before resetting leftover settlements.'
+                        : clearAllBlockedByUnsettled
+                          ? 'Record settlements until all balances reach ₹0.00 before clearing expenses.'
+                          : canResetOrphanedSettlements
+                            ? 'Void leftover settlements so all group balances return to ₹0.00'
+                            : 'Clear settled expenses from this group'
+                    }
+                  >
+                    <span>
+                      <Button
+                        variant="outlined"
+                        color="error"
+                        disabled={
+                          resetBlockedByArchived ||
+                          (!canResetOrphanedSettlements &&
+                            (groupActiveCount === 0 || clearAllBlockedByUnsettled)) ||
+                          bulkBusy
+                        }
+                        startIcon={<DeleteSweepOutlinedIcon />}
+                        onClick={() => openBulkDialog('CLEAR')}
+                        sx={{ minHeight: 44 }}
+                      >
+                        {canResetOrphanedSettlements ? 'Reset settlements' : 'Clear all'}
+                      </Button>
+                    </span>
+                  </Tooltip>
+                ) : null}
                 <Button
                   variant="contained"
                   startIcon={<AddRoundedIcon />}
@@ -525,7 +539,7 @@ export function ExpensesTabPanel({
         </Alert>
       ) : null}
 
-      {canMutate && canResetOrphanedSettlements ? (
+      {canMutate && isOwner && canResetOrphanedSettlements ? (
         <Alert
           severity="warning"
           action={
@@ -939,7 +953,7 @@ export function ExpensesTabPanel({
         </Stack>
       )}
 
-      {data.archivedExpenses.length > 0 ? (
+      {hasAnyArchived ? (
         <Paper
           elevation={0}
           sx={{
@@ -961,7 +975,15 @@ export function ExpensesTabPanel({
               endIcon={showArchived ? <ExpandLessRoundedIcon /> : <ExpandMoreRoundedIcon />}
               sx={{ justifyContent: 'flex-start', color: billoVars.color.text.primary }}
             >
-              Archived expenses ({data.archivedExpenses.length} · {formatINR(data.archivedTotalPaise)})
+              {data.archivedExpenses.length > 0
+                ? `Archived expenses (${data.archivedExpenses.length} · ${formatINR(data.archivedTotalPaise)}${
+                    archivedSettlementCount > 0
+                      ? ` · ${archivedSettlementCount} ${
+                          archivedSettlementCount === 1 ? 'settlement' : 'settlements'
+                        }`
+                      : ''
+                  })`
+                : `Archived settlements (${archivedSettlementCount})`}
             </Button>
 
             {canMutate && showArchived ? (
@@ -985,11 +1007,24 @@ export function ExpensesTabPanel({
                     return;
                   }
                   setShowArchived(false);
+                  const parts: string[] = [];
+                  if (res.data.restoredCount > 0) {
+                    parts.push(
+                      `${res.data.restoredCount} ${
+                        res.data.restoredCount === 1 ? 'expense' : 'expenses'
+                      }`,
+                    );
+                  }
+                  if (res.data.restoredSettlementCount > 0) {
+                    parts.push(
+                      `${res.data.restoredSettlementCount} ${
+                        res.data.restoredSettlementCount === 1 ? 'settlement' : 'settlements'
+                      }`,
+                    );
+                  }
                   refreshExpensesView(
                     'success',
-                    `Restored ${res.data.restoredCount} archived ${
-                      res.data.restoredCount === 1 ? 'expense' : 'expenses'
-                    }.`,
+                    `Restored ${parts.length > 0 ? parts.join(' and ') : 'archived records'}. Balances and analytics updated.`,
                   );
                 }}
               >
@@ -1000,6 +1035,13 @@ export function ExpensesTabPanel({
 
           <Collapse in={showArchived}>
             <Stack spacing={1.25} sx={{ mt: 2 }}>
+              {data.archivedExpenses.length === 0 && archivedSettlementCount > 0 ? (
+                <Typography variant="body2" sx={{ color: billoVars.color.text.secondary }}>
+                  Archived settlements ({archivedSettlementCount}) are still set aside while all
+                  expenses have been restored individually. Choose Restore all to bring those
+                  settlements back into active balances.
+                </Typography>
+              ) : null}
               {data.archivedExpenses.map((item) => (
                 <Box
                   key={item.id}
@@ -1043,19 +1085,7 @@ export function ExpensesTabPanel({
                           <RestoreRoundedIcon fontSize="small" />
                         )
                       }
-                      onClick={async () => {
-                        setRestoringId(item.id);
-                        const res = await unarchiveExpenseAction({
-                          groupId,
-                          expenseId: item.id,
-                        });
-                        setRestoringId(null);
-                        if (!res.ok) {
-                          refreshExpensesView('error', res.message);
-                          return;
-                        }
-                        refreshExpensesView('success', `Restored "${item.description}".`);
-                      }}
+                      onClick={() => setRestoringCandidate(item)}
                     >
                       Restore
                     </Button>
@@ -1066,6 +1096,85 @@ export function ExpensesTabPanel({
           </Collapse>
         </Paper>
       ) : null}
+
+      <Dialog
+        open={restoringCandidate !== null}
+        onClose={() => !restoringId && setRestoringCandidate(null)}
+        fullWidth
+        maxWidth="xs"
+      >
+        {(() => {
+          if (!restoringCandidate) return null;
+          const netMap = computeNetBalances([
+            {
+              payerUserId: restoringCandidate.payerUserId,
+              amountPaise: restoringCandidate.amountPaise,
+              splits: restoringCandidate.splits.map((s) => ({
+                userId: s.userId,
+                sharePaise: s.sharePaise,
+              })),
+            },
+          ]);
+          const previewDelta = formatNetDeltaSummary(
+            Object.fromEntries(netMap.entries()),
+            memberNameMap,
+            currentUserId,
+          );
+          return (
+            <>
+              <DialogTitle>Restore &ldquo;{restoringCandidate.description}&rdquo;?</DialogTitle>
+              <DialogContent dividers>
+                <Stack spacing={1.5}>
+                  <Typography variant="body2" sx={{ color: billoVars.color.text.secondary }}>
+                    Restoring this {formatINR(restoringCandidate.amountPaise)} expense returns it to
+                    active balances, dashboard totals, and analytics.
+                  </Typography>
+                  <Alert severity="info">
+                    Balance change: {previewDelta}
+                    {archivedSettlementCount > 0
+                      ? ' Archived settlements stay set aside until you click Restore all.'
+                      : ''}
+                  </Alert>
+                </Stack>
+              </DialogContent>
+              <DialogActions sx={{ px: 3, py: 2 }}>
+                <Button onClick={() => setRestoringCandidate(null)} disabled={Boolean(restoringId)}>
+                  Cancel
+                </Button>
+                <Button
+                  variant="contained"
+                  disabled={Boolean(restoringId)}
+                  startIcon={
+                    restoringId === restoringCandidate.id ? (
+                      <CircularProgress size={16} color="inherit" />
+                    ) : undefined
+                  }
+                  onClick={async () => {
+                    const target = restoringCandidate;
+                    setRestoringId(target.id);
+                    const res = await unarchiveExpenseAction({
+                      groupId,
+                      expenseId: target.id,
+                    });
+                    setRestoringId(null);
+                    setRestoringCandidate(null);
+                    if (!res.ok) {
+                      refreshExpensesView('error', res.message);
+                      return;
+                    }
+                    refreshExpensesView(
+                      'success',
+                      `Restored "${target.description}". Balances updated.`,
+                    );
+                  }}
+                >
+                  {restoringId === restoringCandidate.id ? 'Restoring…' : 'Restore expense'}
+                </Button>
+              </DialogActions>
+            </>
+          );
+        })()}
+      </Dialog>
 
       <Dialog
         open={confirmBulk !== null}
@@ -1114,7 +1223,13 @@ export function ExpensesTabPanel({
                     {confirmBulk === 'ARCHIVE'
                       ? `This will move all ${groupActiveCount} active ${
                           groupActiveCount === 1 ? 'expense' : 'expenses'
-                        } (${formatINR(groupActiveTotalPaise)}) in "${groupName}" into Archived expenses so your main list starts fresh. You can restore them anytime.`
+                        } (${formatINR(groupActiveTotalPaise)})${
+                          liveSettlementCount > 0
+                            ? ` and ${liveSettlementCount} live ${
+                                liveSettlementCount === 1 ? 'settlement' : 'settlements'
+                              }`
+                            : ''
+                        } in "${groupName}" into Archived so they stop counting toward active balances, dashboard totals, and analytics until restored.`
                       : isResetOnly
                         ? `Active expenses in "${groupName}" are already cleared. Clearing will void ${expectedCounts.liveSettlements} live ${
                             expectedCounts.liveSettlements === 1 ? 'settlement' : 'settlements'
@@ -1131,6 +1246,11 @@ export function ExpensesTabPanel({
                               : ''
                           } across "${groupName}".`}
                   </Typography>
+                  {confirmBulk === 'ARCHIVE' && openBalancePaise > 0 ? (
+                    <Alert severity="info">
+                      Setting aside {formatINR(openBalancePaise)} in open balances until restored.
+                    </Alert>
+                  ) : null}
                   {confirmBulk === 'CLEAR' ? (
                     <TextField
                       fullWidth
@@ -1165,11 +1285,21 @@ export function ExpensesTabPanel({
                           return;
                         }
                         setConfirmBulk(null);
+                        const parts = [
+                          `${res.data.archivedCount} active ${
+                            res.data.archivedCount === 1 ? 'expense' : 'expenses'
+                          }`,
+                        ];
+                        if (res.data.archivedSettlementCount > 0) {
+                          parts.push(
+                            `${res.data.archivedSettlementCount} ${
+                              res.data.archivedSettlementCount === 1 ? 'settlement' : 'settlements'
+                            }`,
+                          );
+                        }
                         refreshExpensesView(
                           'success',
-                          `Archived ${res.data.archivedCount} active ${
-                            res.data.archivedCount === 1 ? 'expense' : 'expenses'
-                          }. Balances remain intact.`,
+                          `Archived ${parts.join(' and ')}. Active balances reset until restored.`,
                         );
                       } else {
                         const res = await clearAllExpensesAction({

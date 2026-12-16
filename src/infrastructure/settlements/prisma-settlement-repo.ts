@@ -12,6 +12,7 @@ import {
   validateSettlement,
 } from '@/domain/settlement/settlement-rules';
 import { runFinancialMutation } from '@/infrastructure/db/financial-mutation';
+import { LIVE_SETTLEMENT_WHERE } from '@/infrastructure/db/live-filters';
 import { prisma } from '@/infrastructure/db/prisma';
 
 function dateStringToUtcDate(dateStr: string): Date {
@@ -95,7 +96,7 @@ export class PrismaSettlementRepository implements SettlementRepositoryPort {
               fromUserId: input.fromUserId,
               toUserId: input.toUserId,
               amountPaise: input.amountPaise,
-              voidedAt: null,
+              ...LIVE_SETTLEMENT_WHERE,
               createdAt: { gte: tenMinutesAgo },
             },
             select: { id: true },
@@ -159,6 +160,15 @@ export class PrismaSettlementRepository implements SettlementRepositoryPort {
           return {
             ok: false,
             result: fail('VALIDATION_FAILED', 'Settlement not found.'),
+          };
+        }
+        if (existing.archivedAt !== null) {
+          return {
+            ok: false,
+            result: fail(
+              'VALIDATION_FAILED',
+              'This settlement was archived with its expenses. Restore them first.',
+            ),
           };
         }
 
@@ -265,6 +275,7 @@ export class PrismaSettlementRepository implements SettlementRepositoryPort {
         voidedBy: r.voidedBy,
         voidedByName: r.voider?.name ?? null,
         voidReason: r.voidReason,
+        archivedAt: r.archivedAt,
       })),
     );
   }

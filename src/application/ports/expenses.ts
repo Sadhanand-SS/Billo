@@ -70,7 +70,12 @@ export type ExpenseAuditSnapshot = {
 export type ExpenseAuditEntry = {
   id: string;
   occurredAt: Date;
-  action: 'EXPENSE_CREATED' | 'EXPENSE_UPDATED' | 'EXPENSE_DELETED';
+  action:
+    | 'EXPENSE_CREATED'
+    | 'EXPENSE_UPDATED'
+    | 'EXPENSE_DELETED'
+    | 'EXPENSES_ARCHIVED'
+    | 'EXPENSES_RESTORED';
   actorUserId: string;
   actorName: string;
   before: ExpenseAuditSnapshot | null;
@@ -138,18 +143,21 @@ export interface ExpenseRepositoryPort {
     groupId: string;
     actorUserId: string;
     now: Date;
-  }): Promise<ActionResult<{ archivedCount: number }>>;
+    requestId: string;
+  }): Promise<ActionResult<{ archivedCount: number; archivedSettlementCount: number }>>;
 
   unarchiveExpense(input: {
     groupId: string;
     expenseId: string;
     actorUserId: string;
+    requestId: string;
   }): Promise<ActionResult<{ id: string }>>;
 
   unarchiveAllExpenses(input: {
     groupId: string;
     actorUserId: string;
-  }): Promise<ActionResult<{ restoredCount: number }>>;
+    requestId: string;
+  }): Promise<ActionResult<{ restoredCount: number; restoredSettlementCount: number }>>;
 
   clearAllExpenses(input: {
     groupId: string;

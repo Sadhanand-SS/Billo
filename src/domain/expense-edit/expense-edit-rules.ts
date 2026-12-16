@@ -109,9 +109,11 @@ export type ClearAllPreconditionDecision =
     };
 
 /**
- * RC-02 (step 1) & RC-04: Precondition checks executed inside the group lock before clearing
- * or resetting settlements. Refuses stale snapshots, any archived expenses, empty groups, and
- * unsettled balances (when live expenses exist).
+ * RC-02 (step 2) & RC-04: Precondition checks executed inside the group lock before clearing
+ * or resetting settlements. Because archived expenses and archived settlements no longer affect
+ * active balances, clearing active expenses is permitted alongside archived records as long as
+ * all active balances are settled (₹0.00). Resetting settlements when no active expenses remain
+ * still refuses if any archived expenses exist.
  */
 export function checkClearAllPreconditions(params: {
   activeExpenseCount: number;
@@ -132,24 +134,26 @@ export function checkClearAllPreconditions(params: {
     };
   }
 
-  if (params.archivedExpenseCount > 0) {
-    return {
-      allowed: false,
-      code: 'VALIDATION_FAILED',
-      message: 'This group has archived expenses. Restore them before clearing the group.',
-    };
-  }
-
-  if (params.activeExpenseCount === 0 && params.liveSettlementCount === 0) {
-    return {
-      allowed: false,
-      code: 'VALIDATION_FAILED',
-      message: 'There are no active expenses or settlements to clear.',
-    };
+  if (params.activeExpenseCount === 0) {
+    if (params.archivedExpenseCount > 0) {
+      return {
+        allowed: false,
+        code: 'VALIDATION_FAILED',
+        message: 'Only archived expenses remain. Restore them before resetting leftover settlements.',
+      };
+    }
+    if (params.liveSettlementCount === 0) {
+      return {
+        allowed: false,
+        code: 'VALIDATION_FAILED',
+        message: 'There are no active expenses or settlements to clear.',
+      };
+    }
+    return { allowed: true };
   }
 
   const hasUnsettledBalances = Array.from(params.netsBefore.values()).some((net) => net !== 0);
-  if (params.activeExpenseCount > 0 && hasUnsettledBalances) {
+  if (hasUnsettledBalances) {
     return {
       allowed: false,
       code: 'OUTSTANDING_BALANCE',

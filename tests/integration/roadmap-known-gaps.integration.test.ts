@@ -11,7 +11,7 @@ import {
 
 const NOW = new Date('2026-12-15T12:00:00Z');
 
-describe('Known failing DB-level review findings (Batches 3 & 4 target specs)', () => {
+describe('Review findings regression & target specs (Batch 3 fixed, Batch 4 pending)', () => {
   afterAll(async () => {
     await disconnectPrismaAfterTests();
   });
@@ -50,13 +50,14 @@ describe('Known failing DB-level review findings (Batches 3 & 4 target specs)', 
         groupId,
         actorUserId: ownerId,
         now: NOW,
+        requestId: uuid(),
       });
       if (!archived.ok || archived.data.archivedCount !== 1) {
         throw new Error('Setup archiveAllExpenses failed');
       }
     });
 
-    it.fails('F-01: archiving expenses removes them from ledger, dashboard, and analytics totals', async () => {
+    it('F-01: archiving expenses removes them from ledger, dashboard, and analytics totals', async () => {
       const ledger = await testRepos.ledger.getGroupLedger(groupId, ownerId);
       expect(ledger.ok).toBe(true);
       if (ledger.ok) {
@@ -126,11 +127,12 @@ describe('Known failing DB-level review findings (Batches 3 & 4 target specs)', 
         groupId,
         actorUserId: ownerId,
         now: NOW,
+        requestId: uuid(),
       });
       if (!archived.ok) throw new Error(`Setup archiveAllExpenses failed: ${archived.message}`);
     });
 
-    it.fails('F-03: voiding an archived settlement is refused with VALIDATION_FAILED until restored', async () => {
+    it('F-03: voiding an archived settlement is refused with VALIDATION_FAILED until restored', async () => {
       const voidRes = await testRepos.settlements.voidSettlement({
         groupId,
         settlementId,
@@ -143,7 +145,7 @@ describe('Known failing DB-level review findings (Batches 3 & 4 target specs)', 
     });
   });
 
-  describe('F-06: voiding a settlement involving a departed member must be refused', () => {
+  describe('F-06 (Batch 4): voiding a settlement involving a departed member must be refused', () => {
     let groupId: string;
     let ownerId: string;
     let settlementId: string;
@@ -233,18 +235,19 @@ describe('Known failing DB-level review findings (Batches 3 & 4 target specs)', 
         groupId,
         actorUserId: ownerId,
         now: NOW,
+        requestId: uuid(),
       });
       if (!archived.ok) throw new Error(`Setup archiveAllExpenses failed: ${archived.message}`);
 
       const restored = await testRepos.expenses.unarchiveAllExpenses({
         groupId,
         actorUserId: ownerId,
+        requestId: uuid(),
       });
       if (!restored.ok) throw new Error(`Setup unarchiveAllExpenses failed: ${restored.message}`);
     });
 
-    it.fails('F-07: archiveAll and unarchiveAll write EXPENSES_ARCHIVED and EXPENSES_RESTORED audit events', async () => {
-      // Query without invalid enum literals in SQL so PostgreSQL executes normally
+    it('F-07: archiveAll and unarchiveAll write EXPENSES_ARCHIVED and EXPENSES_RESTORED audit events', async () => {
       const events = await prisma.auditEvent.findMany({
         where: { groupId },
         orderBy: { id: 'asc' },
@@ -303,7 +306,7 @@ describe('Known failing DB-level review findings (Batches 3 & 4 target specs)', 
       if (!left.ok) throw new Error(`Setup leaveGroup failed: ${left.message}`);
     });
 
-    it.fails('F-19: clearAll succeeds when a former member is at ₹0.00 net balance', async () => {
+    it('F-19: clearAll succeeds when a former member is at ₹0.00 net balance', async () => {
       const cleared = await testRepos.expenses.clearAllExpenses({
         groupId,
         actorUserId: ownerId,
@@ -349,11 +352,12 @@ describe('Known failing DB-level review findings (Batches 3 & 4 target specs)', 
         groupId,
         actorUserId: ownerId,
         now: NOW,
+        requestId: uuid(),
       });
       if (!archived.ok) throw new Error(`Setup archiveAllExpenses failed: ${archived.message}`);
     });
 
-    it.fails('F-20: editing or deleting an archived expense is refused with STALE_VERSION until restored', async () => {
+    it('F-20: editing or deleting an archived expense is refused with STALE_VERSION until restored', async () => {
       const updateRes = await testRepos.expenses.updateExpense({
         groupId,
         expenseId,

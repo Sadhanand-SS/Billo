@@ -99,17 +99,19 @@ From batch 2 onwards, also `pnpm test:integration` (added in that batch).
 **Before deploying:** list the groups that hold archived expenses, press Restore all in each, deploy, then archive again. Otherwise their balances change the moment the release goes live.
 
 **Acceptance criteria**
-- [ ] The six cases in [review §7](DESIGN_TO_CODEBASE_REVIEW.md#7-financial-correctness) give the "right" result.
-- [ ] Archive all moves settlements with the expenses. Restore all then returns identical nets for every member.
-- [ ] With open balances, the archive dialog names the amount being set aside.
-- [ ] Clear all is refused while any balance is open, with nothing written.
-- [ ] Expenses, Balances, Dashboard and Analytics agree in each state.
-- [ ] Each action writes its audit events and appears in Activity. Other open screens update.
-- [ ] A group with a departed member at zero can be archived and cleared.
-- [ ] Only the group owner can clear or reset settlements. Other members do not see the button, and the server refuses them.
-- [ ] Restoring one expense first shows how balances will change.
+- [x] The six cases in [review §7](DESIGN_TO_CODEBASE_REVIEW.md#7-financial-correctness) give the "right" result.
+- [x] Archive all moves settlements with the expenses. Restore all then returns identical nets for every member.
+- [x] With open balances, the archive dialog names the amount being set aside.
+- [x] Clear all is refused while any balance is open, with nothing written.
+- [x] Expenses, Balances, Dashboard and Analytics agree in each state.
+- [x] Each action writes its audit events and appears in Activity. Other open screens update.
+- [x] A group with a departed member at zero can be archived and cleared.
+- [x] Only the group owner can clear or reset settlements. Other members do not see the button, and the server refuses them.
+- [x] Restoring one expense first shows how balances will change.
 
 **Verify:** standard and integration checks; the property test "clear always ends at zero"; a manual pass with two users.
+
+**Status:** Batch 3 code changes, 2 migrations, unit tests, production build, and 7 PostgreSQL 18.4 integration suites (26 tests including `clearAll` property test and promoted `F-01`, `F-03`, `F-07`, `F-19`, `F-20` specs) verified green; manual two-user browser pass and applying the two new migrations to Neon production await owner deployment.
 
 ---
 

@@ -112,6 +112,7 @@ export default async function GroupDetailPage({
         ...s,
         createdAt: s.createdAt.toISOString(),
         voidedAt: s.voidedAt ? s.voidedAt.toISOString() : null,
+        archivedAt: s.archivedAt ? s.archivedAt.toISOString() : null,
       }))
     : [];
 

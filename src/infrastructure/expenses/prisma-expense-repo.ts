@@ -18,12 +18,13 @@ import type { ExpenseCategoryValue } from '@/domain/expenses/categories';
 import { computeNetBalances, diffNetBalances } from '@/domain/ledger/net-balances';
 import {
   type MembershipSnapshot,
+  canClearGroup,
   canViewGroup,
-  requireActiveMember,
 } from '@/domain/policies/group-policies';
 import type { ComputedSplitRow, SplitMethodValue } from '@/domain/splits/split-engine';
 import { safeAggregateToNumber } from '@/infrastructure/db/aggregate';
 import { loadLiveGroupNetsInTx, runFinancialMutation } from '@/infrastructure/db/financial-mutation';
+import { LIVE_EXPENSE_WHERE, LIVE_SETTLEMENT_WHERE } from '@/infrastructure/db/live-filters';
 import { prisma } from '@/infrastructure/db/prisma';
 
 function dateStringToUtcDate(dateStr: string): Date {
@@ -207,6 +208,15 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
             result: fail('EXPENSE_DELETED', 'This expense has already been deleted.'),
           };
         }
+        if (existing.archivedAt !== null) {
+          return {
+            ok: false,
+            result: fail(
+              'STALE_VERSION',
+              'This expense was archived. Restore it before making changes.',
+            ),
+          };
+        }
         if (existing.version !== input.expectedVersion) {
           return {
             ok: false,
@@ -365,6 +375,15 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
             result: fail('EXPENSE_DELETED', 'This expense has already been deleted.'),
           };
         }
+        if (existing.archivedAt !== null) {
+          return {
+            ok: false,
+            result: fail(
+              'STALE_VERSION',
+              'This expense was archived. Restore it before making changes.',
+            ),
+          };
+        }
         if (existing.version !== input.expectedVersion) {
           return {
             ok: false,
@@ -455,12 +474,23 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
       return fail('NOT_A_MEMBER', "This group isn't available to you.");
     }
 
-    const [events, groupMembers] = await Promise.all([
+    const [events, groupArchiveEvents, groupMembers] = await Promise.all([
       prisma.auditEvent.findMany({
         where: {
           groupId: input.groupId,
           entityType: 'EXPENSE',
           entityId: input.expenseId,
+        },
+        include: {
+          actor: { select: { name: true } },
+        },
+        orderBy: { id: 'desc' },
+      }),
+      prisma.auditEvent.findMany({
+        where: {
+          groupId: input.groupId,
+          entityType: 'GROUP',
+          action: { in: ['EXPENSES_ARCHIVED', 'EXPENSES_RESTORED'] },
         },
         include: {
           actor: { select: { name: true } },
@@ -478,12 +508,26 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
       memberNames[m.userId] = m.user.name;
     }
 
+    const matchingGroupEvents = groupArchiveEvents.filter((ev) => {
+      const afterObj = ev.after as { expenseIds?: unknown } | null;
+      return (
+        Array.isArray(afterObj?.expenseIds) &&
+        afterObj.expenseIds.includes(input.expenseId)
+      );
+    });
+
+    const combinedEvents = [...events, ...matchingGroupEvents].sort((a, b) =>
+      a.id > b.id ? -1 : a.id < b.id ? 1 : 0,
+    );
+
     const entries: ExpenseAuditEntry[] = [];
-    for (const ev of events) {
+    for (const ev of combinedEvents) {
       if (
         ev.action !== 'EXPENSE_CREATED' &&
         ev.action !== 'EXPENSE_UPDATED' &&
-        ev.action !== 'EXPENSE_DELETED'
+        ev.action !== 'EXPENSE_DELETED' &&
+        ev.action !== 'EXPENSES_ARCHIVED' &&
+        ev.action !== 'EXPENSES_RESTORED'
       ) {
         continue;
       }
@@ -629,52 +673,101 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
     groupId: string;
     actorUserId: string;
     now: Date;
-  }): Promise<ActionResult<{ archivedCount: number }>> {
-    return prisma.$transaction(async (tx) => {
-      const locked = await tx.$queryRaw<Array<{ id: string; archived_at: Date | null }>>`
-        SELECT id, archived_at
-        FROM expense_group
-        WHERE id = ${input.groupId}::uuid
-        FOR UPDATE
-      `;
-      const group = locked[0];
-      if (!group) {
-        return fail('NOT_A_MEMBER', "This group isn't available to you.");
-      }
+    requestId: string;
+  }): Promise<ActionResult<{ archivedCount: number; archivedSettlementCount: number }>> {
+    return runFinancialMutation({
+      actorUserId: input.actorUserId,
+      groupId: input.groupId,
+      requestId: input.requestId,
+      work: async (tx) => {
+        const [expenses, settlements, members] = await Promise.all([
+          tx.expense.findMany({
+            where: { groupId: input.groupId, ...LIVE_EXPENSE_WHERE },
+            select: {
+              id: true,
+              payerUserId: true,
+              amountPaise: true,
+              splits: { select: { userId: true, sharePaise: true } },
+            },
+          }),
+          tx.settlement.findMany({
+            where: { groupId: input.groupId, ...LIVE_SETTLEMENT_WHERE },
+            select: {
+              id: true,
+              fromUserId: true,
+              toUserId: true,
+              amountPaise: true,
+            },
+          }),
+          tx.groupMember.findMany({
+            where: { groupId: input.groupId },
+            include: { user: { select: { name: true } } },
+          }),
+        ]);
 
-      const actorRow = await tx.groupMember.findUnique({
-        where: { groupId_userId: { groupId: input.groupId, userId: input.actorUserId } },
-      });
-      const activeCheck = requireActiveMember(
-        actorRow
-          ? {
-              groupId: actorRow.groupId,
-              userId: actorRow.userId,
-              role: actorRow.role,
-              status: actorRow.status,
-            }
-          : null,
-      );
-      if (!activeCheck.allowed) {
-        return fail(activeCheck.code, activeCheck.message);
-      }
-      if (group.archived_at !== null) {
-        return fail('GROUP_ARCHIVED', 'Archived groups are read-only.');
-      }
+        if (expenses.length === 0) {
+          return {
+            ok: false,
+            result: fail('VALIDATION_FAILED', 'There are no active expenses to archive.'),
+          };
+        }
 
-      const res = await tx.expense.updateMany({
-        where: {
-          groupId: input.groupId,
-          deletedAt: null,
-          archivedAt: null,
-        },
-        data: {
-          archivedAt: input.now,
-          archivedBy: input.actorUserId,
-        },
-      });
+        const activeSet = new Set(members.filter((m) => m.status === 'ACTIVE').map((m) => m.userId));
+        const nameById = new Map(members.map((m) => [m.userId, m.user.name]));
+        const movedNets = computeNetBalances(expenses, settlements);
 
-      return ok({ archivedCount: res.count });
+        for (const [userId, net] of movedNets.entries()) {
+          if (net !== 0 && !activeSet.has(userId)) {
+            const name = nameById.get(userId) ?? 'A former member';
+            return {
+              ok: false,
+              result: fail(
+                'FORMER_MEMBER_AFFECTED',
+                `${name} has left this group, so open balances involving them cannot be archived.`,
+              ),
+            };
+          }
+        }
+
+        const expenseIds = expenses.map((e) => e.id);
+        const settlementIds = settlements.map((s) => s.id);
+        const mark = { archivedAt: input.now, archivedBy: input.actorUserId };
+
+        await tx.expense.updateMany({
+          where: { id: { in: expenseIds } },
+          data: {
+            ...mark,
+            version: { increment: 1 },
+          },
+        });
+
+        if (settlementIds.length > 0) {
+          await tx.settlement.updateMany({
+            where: { id: { in: settlementIds } },
+            data: mark,
+          });
+        }
+
+        return {
+          ok: true,
+          data: {
+            archivedCount: expenseIds.length,
+            archivedSettlementCount: settlementIds.length,
+          },
+          audit: {
+            action: 'EXPENSES_ARCHIVED',
+            entityType: 'GROUP',
+            entityId: input.groupId,
+            before: null,
+            after: {
+              expenseIds,
+              settlementIds,
+              archivedCount: expenseIds.length,
+              archivedSettlementCount: settlementIds.length,
+            },
+          },
+        };
+      },
     });
   }
 
@@ -682,107 +775,188 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
     groupId: string;
     expenseId: string;
     actorUserId: string;
+    requestId: string;
   }): Promise<ActionResult<{ id: string }>> {
-    return prisma.$transaction(async (tx) => {
-      const locked = await tx.$queryRaw<Array<{ id: string; archived_at: Date | null }>>`
-        SELECT id, archived_at
-        FROM expense_group
-        WHERE id = ${input.groupId}::uuid
-        FOR UPDATE
-      `;
-      const group = locked[0];
-      if (!group) {
-        return fail('NOT_A_MEMBER', "This group isn't available to you.");
-      }
+    return runFinancialMutation({
+      actorUserId: input.actorUserId,
+      groupId: input.groupId,
+      requestId: input.requestId,
+      work: async (tx) => {
+        const [existing, members] = await Promise.all([
+          tx.expense.findFirst({
+            where: { id: input.expenseId, groupId: input.groupId, deletedAt: null },
+            include: {
+              splits: { select: { userId: true, sharePaise: true } },
+            },
+          }),
+          tx.groupMember.findMany({
+            where: { groupId: input.groupId },
+            include: { user: { select: { name: true } } },
+          }),
+        ]);
 
-      const actorRow = await tx.groupMember.findUnique({
-        where: { groupId_userId: { groupId: input.groupId, userId: input.actorUserId } },
-      });
-      const activeCheck = requireActiveMember(
-        actorRow
-          ? {
-              groupId: actorRow.groupId,
-              userId: actorRow.userId,
-              role: actorRow.role,
-              status: actorRow.status,
-            }
-          : null,
-      );
-      if (!activeCheck.allowed) {
-        return fail(activeCheck.code, activeCheck.message);
-      }
-      if (group.archived_at !== null) {
-        return fail('GROUP_ARCHIVED', 'Archived groups are read-only.');
-      }
+        if (!existing) {
+          return {
+            ok: false,
+            result: fail('VALIDATION_FAILED', 'Expense not found.'),
+          };
+        }
+        if (existing.archivedAt === null) {
+          return {
+            ok: false,
+            result: fail('VALIDATION_FAILED', 'This expense is already active.'),
+          };
+        }
 
-      const existing = await tx.expense.findFirst({
-        where: { id: input.expenseId, groupId: input.groupId, deletedAt: null },
-      });
-      if (!existing) {
-        return fail('VALIDATION_FAILED', 'Expense not found.');
-      }
+        const activeSet = new Set(members.filter((m) => m.status === 'ACTIVE').map((m) => m.userId));
+        const nameById = new Map(members.map((m) => [m.userId, m.user.name]));
+        const movedNets = computeNetBalances([existing], []);
 
-      await tx.expense.update({
-        where: { id: existing.id },
-        data: {
-          archivedAt: null,
-          archivedBy: null,
-        },
-      });
+        for (const [userId, net] of movedNets.entries()) {
+          if (net !== 0 && !activeSet.has(userId)) {
+            const name = nameById.get(userId) ?? 'A former member';
+            return {
+              ok: false,
+              result: fail(
+                'FORMER_MEMBER_AFFECTED',
+                `${name} has left this group, so restoring this expense would reopen a balance for them. Re-invite them first.`,
+              ),
+            };
+          }
+        }
 
-      return ok({ id: existing.id });
+        await tx.expense.update({
+          where: { id: existing.id },
+          data: {
+            archivedAt: null,
+            archivedBy: null,
+            version: { increment: 1 },
+          },
+        });
+
+        return {
+          ok: true,
+          data: { id: existing.id },
+          audit: {
+            action: 'EXPENSES_RESTORED',
+            entityType: 'GROUP',
+            entityId: input.groupId,
+            before: null,
+            after: {
+              expenseIds: [existing.id],
+              settlementIds: [],
+              description: existing.description,
+              singleRestore: true,
+            },
+          },
+        };
+      },
     });
   }
 
   async unarchiveAllExpenses(input: {
     groupId: string;
     actorUserId: string;
-  }): Promise<ActionResult<{ restoredCount: number }>> {
-    return prisma.$transaction(async (tx) => {
-      const locked = await tx.$queryRaw<Array<{ id: string; archived_at: Date | null }>>`
-        SELECT id, archived_at
-        FROM expense_group
-        WHERE id = ${input.groupId}::uuid
-        FOR UPDATE
-      `;
-      const group = locked[0];
-      if (!group) {
-        return fail('NOT_A_MEMBER', "This group isn't available to you.");
-      }
+    requestId: string;
+  }): Promise<ActionResult<{ restoredCount: number; restoredSettlementCount: number }>> {
+    return runFinancialMutation({
+      actorUserId: input.actorUserId,
+      groupId: input.groupId,
+      requestId: input.requestId,
+      work: async (tx) => {
+        const [expenses, settlements, members] = await Promise.all([
+          tx.expense.findMany({
+            where: { groupId: input.groupId, deletedAt: null, archivedAt: { not: null } },
+            select: {
+              id: true,
+              payerUserId: true,
+              amountPaise: true,
+              splits: { select: { userId: true, sharePaise: true } },
+            },
+          }),
+          tx.settlement.findMany({
+            where: { groupId: input.groupId, voidedAt: null, archivedAt: { not: null } },
+            select: {
+              id: true,
+              fromUserId: true,
+              toUserId: true,
+              amountPaise: true,
+            },
+          }),
+          tx.groupMember.findMany({
+            where: { groupId: input.groupId },
+            include: { user: { select: { name: true } } },
+          }),
+        ]);
 
-      const actorRow = await tx.groupMember.findUnique({
-        where: { groupId_userId: { groupId: input.groupId, userId: input.actorUserId } },
-      });
-      const activeCheck = requireActiveMember(
-        actorRow
-          ? {
-              groupId: actorRow.groupId,
-              userId: actorRow.userId,
-              role: actorRow.role,
-              status: actorRow.status,
-            }
-          : null,
-      );
-      if (!activeCheck.allowed) {
-        return fail(activeCheck.code, activeCheck.message);
-      }
-      if (group.archived_at !== null) {
-        return fail('GROUP_ARCHIVED', 'Archived groups are read-only.');
-      }
+        if (expenses.length === 0 && settlements.length === 0) {
+          return {
+            ok: false,
+            result: fail(
+              'VALIDATION_FAILED',
+              'There are no archived expenses or settlements to restore.',
+            ),
+          };
+        }
 
-      const res = await tx.expense.updateMany({
-        where: {
-          groupId: input.groupId,
-          deletedAt: null,
-          archivedAt: { not: null },
-        },
-        data: {
-          archivedAt: null,
-          archivedBy: null,
-        },
-      });
+        const activeSet = new Set(members.filter((m) => m.status === 'ACTIVE').map((m) => m.userId));
+        const nameById = new Map(members.map((m) => [m.userId, m.user.name]));
+        const movedNets = computeNetBalances(expenses, settlements);
 
-      return ok({ restoredCount: res.count });
+        for (const [userId, net] of movedNets.entries()) {
+          if (net !== 0 && !activeSet.has(userId)) {
+            const name = nameById.get(userId) ?? 'A former member';
+            return {
+              ok: false,
+              result: fail(
+                'FORMER_MEMBER_AFFECTED',
+                `${name} has left this group, so restoring archived balances for them requires re-inviting them first.`,
+              ),
+            };
+          }
+        }
+
+        const expenseIds = expenses.map((e) => e.id);
+        const settlementIds = settlements.map((s) => s.id);
+        const clearMark = { archivedAt: null, archivedBy: null };
+
+        if (expenseIds.length > 0) {
+          await tx.expense.updateMany({
+            where: { id: { in: expenseIds } },
+            data: {
+              ...clearMark,
+              version: { increment: 1 },
+            },
+          });
+        }
+
+        if (settlementIds.length > 0) {
+          await tx.settlement.updateMany({
+            where: { id: { in: settlementIds } },
+            data: clearMark,
+          });
+        }
+
+        return {
+          ok: true,
+          data: {
+            restoredCount: expenseIds.length,
+            restoredSettlementCount: settlementIds.length,
+          },
+          audit: {
+            action: 'EXPENSES_RESTORED',
+            entityType: 'GROUP',
+            entityId: input.groupId,
+            before: null,
+            after: {
+              expenseIds,
+              settlementIds,
+              restoredCount: expenseIds.length,
+              restoredSettlementCount: settlementIds.length,
+            },
+          },
+        };
+      },
     });
   }
 
@@ -804,14 +978,14 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
       groupId: input.groupId,
       requestId: input.requestId,
       work: async (tx, actor, netsBefore) => {
-        const editPolicy = canEditExpense(actor, false);
-        if (!editPolicy.allowed) {
-          return { ok: false, result: fail(editPolicy.code, editPolicy.message) };
+        const clearPolicy = canClearGroup(actor);
+        if (!clearPolicy.allowed) {
+          return { ok: false, result: fail(clearPolicy.code, clearPolicy.message) };
         }
 
         const [existingList, archivedCount, activeSettlements, members] = await Promise.all([
           tx.expense.findMany({
-            where: { groupId: input.groupId, deletedAt: null, archivedAt: null },
+            where: { groupId: input.groupId, ...LIVE_EXPENSE_WHERE },
             include: {
               splits: {
                 orderBy: { userId: 'asc' },
@@ -822,7 +996,7 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
             where: { groupId: input.groupId, deletedAt: null, archivedAt: { not: null } },
           }),
           tx.settlement.findMany({
-            where: { groupId: input.groupId, voidedAt: null },
+            where: { groupId: input.groupId, ...LIVE_SETTLEMENT_WHERE },
           }),
           tx.groupMember.findMany({
             where: { groupId: input.groupId },
@@ -842,38 +1016,17 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
           return { ok: false, result: fail(precondition.code, precondition.message) };
         }
 
-        const activeSet = new Set(members.filter((m) => m.status === 'ACTIVE').map((m) => m.userId));
-        const nameById = new Map(members.map((m) => [m.userId, m.user.name]));
-
-        for (const existing of existingList) {
-          const formerCheck = checkFormerMemberInvariant({
-            oldExpense: {
-              payerUserId: existing.payerUserId,
-              amountPaise: existing.amountPaise,
-              splits: existing.splits.map((s) => ({ userId: s.userId, sharePaise: s.sharePaise })),
-            },
-            newExpense: null,
-            activeMemberIds: activeSet,
-            nameById,
-          });
-          if (!formerCheck.allowed) {
-            return { ok: false, result: fail(formerCheck.code, formerCheck.message) };
-          }
-        }
-
-        for (const s of activeSettlements) {
-          if (!activeSet.has(s.fromUserId) || !activeSet.has(s.toUserId)) {
-            const formerName =
-              (!activeSet.has(s.fromUserId) ? nameById.get(s.fromUserId) : nameById.get(s.toUserId)) ??
-              'A former member';
-            return {
-              ok: false,
-              result: fail(
-                'FORMER_MEMBER_AFFECTED',
-                `${formerName} has left this group, so settlements involving them cannot be bulk cleared.`,
-              ),
-            };
-          }
+        const formerAffected = members.find(
+          (m) => m.status !== 'ACTIVE' && (netsBefore.get(m.userId) ?? 0) !== 0,
+        );
+        if (formerAffected) {
+          return {
+            ok: false,
+            result: fail(
+              'FORMER_MEMBER_AFFECTED',
+              `${formerAffected.user.name} has left with an open balance, so this group cannot be cleared.`,
+            ),
+          };
         }
 
         if (existingList.length > 0) {

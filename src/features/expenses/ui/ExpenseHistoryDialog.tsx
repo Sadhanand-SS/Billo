@@ -39,6 +39,10 @@ function actionLabel(action: SerializedExpenseAuditEntry['action']): string {
       return 'Edited';
     case 'EXPENSE_DELETED':
       return 'Deleted';
+    case 'EXPENSES_ARCHIVED':
+      return 'Archived';
+    case 'EXPENSES_RESTORED':
+      return 'Restored';
   }
 }
 

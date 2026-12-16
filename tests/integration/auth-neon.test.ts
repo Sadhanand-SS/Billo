@@ -1,3 +1,4 @@
+import { testDatabaseUrl } from './test-db-bootstrap';
 import crypto from 'node:crypto';
 import { afterAll, describe, expect, it } from 'vitest';
 import { createConsumePasswordResetUseCase } from '@/application/use-cases/auth/consume-password-reset';
@@ -14,10 +15,9 @@ import { NodeTokenCrypto } from '@/infrastructure/crypto/node-crypto';
 import { prisma } from '@/infrastructure/db/prisma';
 import { SystemClock, UuidGenerator } from '@/infrastructure/logging/json-logger';
 
-const runIntegration =
-  process.env.RUN_DB_INTEGRATION === '1' && Boolean(process.env.DATABASE_URL);
+const runIntegration = Boolean(testDatabaseUrl);
 
-describe.skipIf(!runIntegration)('Live Neon Auth integration', () => {
+describe.skipIf(!runIntegration)('PostgreSQL Auth integration', () => {
   const uniqueSuffix = crypto.randomBytes(6).toString('hex');
   const testEmail = `billo-auth-test-${uniqueSuffix}@example.com`;
   const testIp = `198.51.100.${Math.floor(Math.random() * 200) + 1}`;
@@ -68,7 +68,11 @@ describe.skipIf(!runIntegration)('Live Neon Auth integration', () => {
         },
       },
     });
-    await prisma.rateLimit.deleteMany({});
+    await prisma.rateLimit.deleteMany({
+      where: {
+        OR: [{ key: { contains: testEmail } }, { key: { contains: testIp } }],
+      },
+    });
     await prisma.$disconnect();
   });
 

@@ -79,6 +79,11 @@ export type ExpenseAuditEntry = {
   memberNames: Record<string, string>;
 };
 
+export type ClearAllExpectedCounts = {
+  activeExpenses: number;
+  liveSettlements: number;
+};
+
 export interface ExpenseRepositoryPort {
   createExpense(input: {
     groupId: string;
@@ -149,6 +154,7 @@ export interface ExpenseRepositoryPort {
   clearAllExpenses(input: {
     groupId: string;
     actorUserId: string;
+    expected: ClearAllExpectedCounts;
     now: Date;
     requestId: string;
   }): Promise<

@@ -55,12 +55,14 @@ From batch 2 onwards, also `pnpm test:integration` (added in that batch).
 **Files:** new `.git`; `.env` and `.env.local` (by the owner); `prisma-expense-repo.ts`; `src/features/expenses/actions.ts` and the expense port and use case (`expected` counts); `ExpensesTabPanel.tsx`; `GroupDetailView.tsx`; `AddExpenseDialog.tsx`; `SettleUpDialog.tsx`; `tests/integration/auth-neon.test.ts`.
 
 **Acceptance criteria**
-- [ ] The first commit contains no environment file. The repository is private.
-- [ ] The local app and tests use a Neon development branch or a local database.
-- [ ] Clear all is refused while any archived expense exists.
-- [ ] With a filter that matches nothing, no "Reset settlements" banner appears.
-- [ ] The dialog shows whole-group counts, requires the group name, and says it cannot be undone.
-- [ ] With a form open, another user's change leaves the typed values in place.
+- [x] The first commit contains no environment file. *(Local Git initialized on `main`; keep remote private when pushing.)*
+- [ ] The local app and tests use a Neon development branch or a local database. *(`auth-neon.test.ts` now skips without `TEST_DATABASE_URL` and refuses `DATABASE_URL` / `neon.tech`; `.neon`, `.env`, and `.env.local` were left untouched by policy so the owner can switch to a Neon `dev` branch.)*
+- [x] Clear all is refused while any archived expense exists.
+- [x] With a filter that matches nothing, no "Reset settlements" banner appears.
+- [x] The dialog shows whole-group counts, requires the group name, and says it cannot be undone.
+- [x] With a form open, another user's change leaves the typed values in place.
+
+**Status:** Batch 1 code changes verified (`typecheck`, `lint`, `test`, `prisma validate`, `build`); manual 2-browser soak test and live PostgreSQL integration test pending a local/CI `TEST_DATABASE_URL` and Neon `dev` branch setup.
 
 **Verify:** standard checks. Then, with two browsers: type in one, add an expense in the other, wait 10 seconds.
 

@@ -67,6 +67,14 @@ export const groupExpensesBulkSchema = z.object({
   groupId: z.string().uuid('Invalid group.'),
 });
 
+export const clearAllExpensesSchema = z.object({
+  groupId: z.string().uuid('Invalid group.'),
+  expected: z.object({
+    activeExpenses: z.number().int().min(0),
+    liveSettlements: z.number().int().min(0),
+  }),
+});
+
 export const unarchiveExpenseSchema = z.object({
   groupId: z.string().uuid('Invalid group.'),
   expenseId: z.string().uuid('Invalid expense.'),

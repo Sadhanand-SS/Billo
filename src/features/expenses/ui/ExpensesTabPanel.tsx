@@ -48,6 +48,7 @@ import {
   unarchiveExpenseAction,
 } from '@/features/expenses/actions';
 import { billoGlassCardSx, billoGlassInsetSx, billoGlassSurfaceSx, billoVars } from '@/theme/mui/theme';
+import { computeExpensesBulkState } from '@/features/expenses/bulk-state';
 import { type ActiveMemberOption, AddExpenseDialog } from './AddExpenseDialog';
 import { DeleteExpenseDialog } from './DeleteExpenseDialog';
 import { ExpenseHistoryDialog } from './ExpenseHistoryDialog';
@@ -83,6 +84,7 @@ function splitMethodBadge(item: SerializedExpenseItem): string {
 
 export function ExpensesTabPanel({
   groupId,
+  groupName,
   currentUserId,
   activeMembers,
   allMembers,
@@ -90,12 +92,13 @@ export function ExpensesTabPanel({
   todayIst,
   initialData,
   refreshSignal,
-  hasGroupSettlements = false,
+  liveSettlementCount = 0,
   hasUnsettledBalances = false,
   onGoToMembers,
   onFeedback,
 }: {
   groupId: string;
+  groupName: string;
   currentUserId: string;
   activeMembers: ActiveMemberOption[];
   allMembers: ActiveMemberOption[];
@@ -103,7 +106,7 @@ export function ExpensesTabPanel({
   todayIst: string;
   initialData: SerializedExpenseList;
   refreshSignal?: string;
-  hasGroupSettlements?: boolean;
+  liveSettlementCount?: number;
   hasUnsettledBalances?: boolean;
   onGoToMembers: () => void;
   onFeedback?: (severity: 'success' | 'error', message: string) => void;
@@ -130,6 +133,11 @@ export function ExpensesTabPanel({
   const [filtering, setFiltering] = React.useState(false);
   const [filterError, setFilterError] = React.useState<string | null>(null);
   const [confirmBulk, setConfirmBulk] = React.useState<'ARCHIVE' | 'CLEAR' | null>(null);
+  const [clearConfirmName, setClearConfirmName] = React.useState('');
+  const [clearExpected, setClearExpected] = React.useState<{
+    activeExpenses: number;
+    liveSettlements: number;
+  } | null>(null);
   const [bulkBusy, setBulkBusy] = React.useState(false);
   const [bulkError, setBulkError] = React.useState<string | null>(null);
   const [showArchived, setShowArchived] = React.useState(false);
@@ -137,9 +145,32 @@ export function ExpensesTabPanel({
 
   const hasActiveFilters = Boolean(fromDate || toDate || category || memberUserId);
   const prevRefreshSignal = React.useRef(refreshSignal);
-  const clearAllBlockedByUnsettled = data.expenses.length > 0 && hasUnsettledBalances;
-  const canResetOrphanedSettlements =
-    data.expenses.length === 0 && data.archivedExpenses.length === 0 && hasGroupSettlements;
+  const {
+    groupActiveCount,
+    groupActiveTotalPaise,
+    hasGroupSettlements,
+    clearAllBlockedByArchived,
+    clearAllBlockedByUnsettled,
+    canResetOrphanedSettlements,
+  } = computeExpensesBulkState({
+    unfilteredActiveCount: initialData.expenses.length,
+    unfilteredTotalPaise: initialData.totalPaise,
+    unfilteredArchivedCount: initialData.archivedExpenses.length,
+    liveSettlementCount,
+    hasUnsettledBalances,
+  });
+
+  function openBulkDialog(mode: 'ARCHIVE' | 'CLEAR') {
+    setBulkError(null);
+    if (mode === 'CLEAR') {
+      setClearConfirmName('');
+      setClearExpected({
+        activeExpenses: groupActiveCount,
+        liveSettlements: liveSettlementCount,
+      });
+    }
+    setConfirmBulk(mode);
+  }
 
   React.useEffect(() => {
     if (!hasActiveFilters) {
@@ -348,23 +379,22 @@ export function ExpensesTabPanel({
               <>
                 <Button
                   variant="outlined"
-                  disabled={data.expenses.length === 0 || bulkBusy}
+                  disabled={groupActiveCount === 0 || bulkBusy}
                   startIcon={<ArchiveOutlinedIcon />}
-                  onClick={() => {
-                    setBulkError(null);
-                    setConfirmBulk('ARCHIVE');
-                  }}
+                  onClick={() => openBulkDialog('ARCHIVE')}
                   sx={{ minHeight: 44 }}
                 >
                   Archive all
                 </Button>
                 <Tooltip
                   title={
-                    clearAllBlockedByUnsettled
-                      ? 'Record settlements until all balances reach ₹0.00 before clearing expenses.'
-                      : canResetOrphanedSettlements
-                        ? 'Void leftover settlements so all group balances return to ₹0.00'
-                        : 'Clear settled expenses from this group'
+                    clearAllBlockedByArchived
+                      ? 'Restore archived expenses before clearing this group.'
+                      : clearAllBlockedByUnsettled
+                        ? 'Record settlements until all balances reach ₹0.00 before clearing expenses.'
+                        : canResetOrphanedSettlements
+                          ? 'Void leftover settlements so all group balances return to ₹0.00'
+                          : 'Clear settled expenses from this group'
                   }
                 >
                   <span>
@@ -372,15 +402,13 @@ export function ExpensesTabPanel({
                       variant="outlined"
                       color="error"
                       disabled={
+                        clearAllBlockedByArchived ||
                         (!canResetOrphanedSettlements &&
-                          (data.expenses.length === 0 || clearAllBlockedByUnsettled)) ||
+                          (groupActiveCount === 0 || clearAllBlockedByUnsettled)) ||
                         bulkBusy
                       }
                       startIcon={<DeleteSweepOutlinedIcon />}
-                      onClick={() => {
-                        setBulkError(null);
-                        setConfirmBulk('CLEAR');
-                      }}
+                      onClick={() => openBulkDialog('CLEAR')}
                       sx={{ minHeight: 44 }}
                     >
                       {canResetOrphanedSettlements ? 'Reset settlements' : 'Clear all'}
@@ -506,10 +534,7 @@ export function ExpensesTabPanel({
               color="inherit"
               variant="outlined"
               disabled={bulkBusy}
-              onClick={() => {
-                setBulkError(null);
-                setConfirmBulk('CLEAR');
-              }}
+              onClick={() => openBulkDialog('CLEAR')}
             >
               Reset settlements
             </Button>
@@ -1048,102 +1073,156 @@ export function ExpensesTabPanel({
         fullWidth
         maxWidth="xs"
       >
-        <DialogTitle>
-          {confirmBulk === 'ARCHIVE'
-            ? 'Archive all active expenses?'
-            : data.expenses.length === 0 && hasGroupSettlements
-              ? 'Reset lingering group settlements?'
-              : 'Clear all active expenses?'}
-        </DialogTitle>
-        <DialogContent dividers>
-          <Stack spacing={1.5}>
-            {bulkError ? (
-              <Alert severity="error" icon={<ErrorOutlineRoundedIcon fontSize="inherit" />} role="alert">
-                {bulkError}
-              </Alert>
-            ) : null}
-            <Typography variant="body2" sx={{ color: billoVars.color.text.secondary }}>
-              {confirmBulk === 'ARCHIVE'
-                ? `This will move all ${data.expenses.length} active ${
-                    data.expenses.length === 1 ? 'expense' : 'expenses'
-                  } (${formatINR(data.totalPaise)}) into Archived expenses so your main list starts fresh. Balances and settlements stay unchanged, and you can restore them anytime.`
-                : data.expenses.length === 0 && hasGroupSettlements
-                  ? 'Active expenses are already cleared, while recorded settlements still affect group balances. Clearing will void those settlements so balances, dashboard totals, and analytics return to ₹0.00.'
-                  : `This will remove all ${data.expenses.length} active ${
-                      data.expenses.length === 1 ? 'expense' : 'expenses'
-                    } (${formatINR(data.totalPaise)})${
-                      hasGroupSettlements ? ' and void recorded settlements' : ''
-                    } in this group, returning balances, dashboard totals, and analytics to ₹0.00 cleanly.`}
-            </Typography>
-          </Stack>
-        </DialogContent>
-        <DialogActions sx={{ px: 3, py: 2 }}>
-          <Button onClick={() => setConfirmBulk(null)} disabled={bulkBusy}>
-            Cancel
-          </Button>
-          <Button
-            variant="contained"
-            color={confirmBulk === 'CLEAR' ? 'error' : 'primary'}
-            disabled={bulkBusy}
-            startIcon={bulkBusy ? <CircularProgress size={16} color="inherit" /> : undefined}
-            onClick={async () => {
-              setBulkError(null);
-              setBulkBusy(true);
-              try {
-                if (confirmBulk === 'ARCHIVE') {
-                  const res = await archiveAllExpensesAction({ groupId });
-                  if (!res.ok) {
-                    setBulkError(res.message);
-                    return;
-                  }
-                  setConfirmBulk(null);
-                  refreshExpensesView(
-                    'success',
-                    `Archived ${res.data.archivedCount} active ${
-                      res.data.archivedCount === 1 ? 'expense' : 'expenses'
-                    }. Balances remain intact.`,
-                  );
-                } else {
-                  const res = await clearAllExpensesAction({ groupId });
-                  if (!res.ok) {
-                    setBulkError(res.message);
-                    return;
-                  }
-                  setConfirmBulk(null);
-                  const parts: string[] = [];
-                  if (res.data.clearedCount > 0) {
-                    parts.push(
-                      `cleared ${res.data.clearedCount} active ${
-                        res.data.clearedCount === 1 ? 'expense' : 'expenses'
-                      }`,
-                    );
-                  }
-                  if (res.data.voidedSettlementCount > 0) {
-                    parts.push(
-                      `reset ${res.data.voidedSettlementCount} ${
-                        res.data.voidedSettlementCount === 1 ? 'settlement' : 'settlements'
-                      }`,
-                    );
-                  }
-                  refreshExpensesView(
-                    'success',
-                    `${parts.length > 0 ? parts.join(' and ').replace(/^[a-z]/, (c) => c.toUpperCase()) : 'Cleared group'}. Balances, dashboard, and analytics updated.`,
-                  );
-                }
-              } finally {
-                setBulkBusy(false);
-              }
-            }}
-          >
-            {bulkBusy
-              ? confirmBulk === 'ARCHIVE'
-                ? 'Archiving…'
-                : 'Clearing…'
-              : confirmBulk === 'ARCHIVE'
-                ? 'Archive all'
-                : 'Clear all'}
-          </Button>
-        </DialogActions>
+        {(() => {
+          const expectedCounts = clearExpected ?? {
+            activeExpenses: groupActiveCount,
+            liveSettlements: liveSettlementCount,
+          };
+          const isResetOnly =
+            confirmBulk === 'CLEAR' &&
+            expectedCounts.activeExpenses === 0 &&
+            expectedCounts.liveSettlements > 0;
+          const clearNameMatches = clearConfirmName.trim() === groupName.trim();
+
+          return (
+            <>
+              <DialogTitle>
+                {confirmBulk === 'ARCHIVE'
+                  ? 'Archive all active expenses?'
+                  : isResetOnly
+                    ? 'Reset lingering group settlements?'
+                    : 'Clear all active expenses?'}
+              </DialogTitle>
+              <DialogContent dividers>
+                <Stack spacing={1.5}>
+                  {bulkError ? (
+                    <Alert
+                      severity="error"
+                      icon={<ErrorOutlineRoundedIcon fontSize="inherit" />}
+                      role="alert"
+                    >
+                      {bulkError}
+                    </Alert>
+                  ) : null}
+                  {confirmBulk === 'CLEAR' ? (
+                    <Alert severity="warning">
+                      This cannot be undone. Cleared expenses and voided settlements cannot be
+                      restored in Billo.
+                    </Alert>
+                  ) : null}
+                  <Typography variant="body2" sx={{ color: billoVars.color.text.secondary }}>
+                    {confirmBulk === 'ARCHIVE'
+                      ? `This will move all ${groupActiveCount} active ${
+                          groupActiveCount === 1 ? 'expense' : 'expenses'
+                        } (${formatINR(groupActiveTotalPaise)}) in "${groupName}" into Archived expenses so your main list starts fresh. You can restore them anytime.`
+                      : isResetOnly
+                        ? `Active expenses in "${groupName}" are already cleared. Clearing will void ${expectedCounts.liveSettlements} live ${
+                            expectedCounts.liveSettlements === 1 ? 'settlement' : 'settlements'
+                          } so balances, dashboard totals, and analytics return to ₹0.00.`
+                        : `This will permanently clear all ${expectedCounts.activeExpenses} active ${
+                            expectedCounts.activeExpenses === 1 ? 'expense' : 'expenses'
+                          } (${formatINR(groupActiveTotalPaise)})${
+                            expectedCounts.liveSettlements > 0
+                              ? ` and void ${expectedCounts.liveSettlements} live ${
+                                  expectedCounts.liveSettlements === 1
+                                    ? 'settlement'
+                                    : 'settlements'
+                                }`
+                              : ''
+                          } across "${groupName}".`}
+                  </Typography>
+                  {confirmBulk === 'CLEAR' ? (
+                    <TextField
+                      fullWidth
+                      size="small"
+                      label={`Type "${groupName}" to confirm`}
+                      placeholder={groupName}
+                      value={clearConfirmName}
+                      onChange={(e) => setClearConfirmName(e.target.value)}
+                      disabled={bulkBusy}
+                      autoComplete="off"
+                    />
+                  ) : null}
+                </Stack>
+              </DialogContent>
+              <DialogActions sx={{ px: 3, py: 2 }}>
+                <Button onClick={() => setConfirmBulk(null)} disabled={bulkBusy}>
+                  Cancel
+                </Button>
+                <Button
+                  variant="contained"
+                  color={confirmBulk === 'CLEAR' ? 'error' : 'primary'}
+                  disabled={bulkBusy || (confirmBulk === 'CLEAR' && !clearNameMatches)}
+                  startIcon={bulkBusy ? <CircularProgress size={16} color="inherit" /> : undefined}
+                  onClick={async () => {
+                    setBulkError(null);
+                    setBulkBusy(true);
+                    try {
+                      if (confirmBulk === 'ARCHIVE') {
+                        const res = await archiveAllExpensesAction({ groupId });
+                        if (!res.ok) {
+                          setBulkError(res.message);
+                          return;
+                        }
+                        setConfirmBulk(null);
+                        refreshExpensesView(
+                          'success',
+                          `Archived ${res.data.archivedCount} active ${
+                            res.data.archivedCount === 1 ? 'expense' : 'expenses'
+                          }. Balances remain intact.`,
+                        );
+                      } else {
+                        const res = await clearAllExpensesAction({
+                          groupId,
+                          expected: expectedCounts,
+                        });
+                        if (!res.ok) {
+                          setBulkError(res.message);
+                          if (res.code === 'STALE_VERSION') {
+                            router.refresh();
+                          }
+                          return;
+                        }
+                        setConfirmBulk(null);
+                        const parts: string[] = [];
+                        if (res.data.clearedCount > 0) {
+                          parts.push(
+                            `cleared ${res.data.clearedCount} active ${
+                              res.data.clearedCount === 1 ? 'expense' : 'expenses'
+                            }`,
+                          );
+                        }
+                        if (res.data.voidedSettlementCount > 0) {
+                          parts.push(
+                            `reset ${res.data.voidedSettlementCount} ${
+                              res.data.voidedSettlementCount === 1 ? 'settlement' : 'settlements'
+                            }`,
+                          );
+                        }
+                        refreshExpensesView(
+                          'success',
+                          `${parts.length > 0 ? parts.join(' and ').replace(/^[a-z]/, (c) => c.toUpperCase()) : 'Cleared group'}. Balances, dashboard, and analytics updated.`,
+                        );
+                      }
+                    } finally {
+                      setBulkBusy(false);
+                    }
+                  }}
+                >
+                  {bulkBusy
+                    ? confirmBulk === 'ARCHIVE'
+                      ? 'Archiving…'
+                      : 'Clearing…'
+                    : confirmBulk === 'ARCHIVE'
+                      ? 'Archive all'
+                      : isResetOnly
+                        ? 'Reset settlements'
+                        : 'Clear all'}
+                </Button>
+              </DialogActions>
+            </>
+          );
+        })()}
       </Dialog>
 
       <AddExpenseDialog

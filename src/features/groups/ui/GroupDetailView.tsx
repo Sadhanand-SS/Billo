@@ -425,6 +425,7 @@ export function GroupDetailView({
       {tab === 'expenses' ? (
         <ExpensesTabPanel
           groupId={group.id}
+          groupName={group.name}
           currentUserId={group.myUserId}
           activeMembers={activeMembers.map((m) => ({ userId: m.userId, name: m.name }))}
           allMembers={group.members.map((m) => ({ userId: m.userId, name: m.name }))}
@@ -432,7 +433,7 @@ export function GroupDetailView({
           todayIst={todayIst}
           initialData={initialExpenses}
           refreshSignal={ledger?.latestAuditEventId}
-          hasGroupSettlements={settlements.some((s) => s.voidedAt === null)}
+          liveSettlementCount={settlements.filter((s) => s.voidedAt === null).length}
           hasUnsettledBalances={Boolean(ledger?.members.some((m) => m.netPaise !== 0))}
           onFeedback={(severity, message) => setFeedback({ severity, message })}
           onGoToMembers={() => {

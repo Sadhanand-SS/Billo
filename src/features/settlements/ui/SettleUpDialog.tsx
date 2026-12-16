@@ -80,9 +80,16 @@ export function SettleUpDialog({
   const [errorMsg, setErrorMsg] = React.useState<string | null>(null);
   const [duplicateWarning, setDuplicateWarning] = React.useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = React.useState<Record<string, string>>({});
+  const wasOpen = React.useRef(false);
 
   React.useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpen.current = false;
+      return;
+    }
+    if (wasOpen.current) return;
+    wasOpen.current = true;
+
     setIdempotencyKey(crypto.randomUUID());
     setErrorMsg(null);
     setDuplicateWarning(null);

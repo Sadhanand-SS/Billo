@@ -70,6 +70,12 @@ function createExpenseHarness() {
       return ok({ restoredCount: stored.length });
     },
     async clearAllExpenses(input) {
+      if (input.expected.activeExpenses !== stored.length || input.expected.liveSettlements !== 1) {
+        return fail(
+          'STALE_VERSION',
+          'This group changed while you were reading. Check the new totals and try again.',
+        );
+      }
       if (input.groupId === '00000000-0000-4000-8000-000000000088') {
         return fail(
           'OUTSTANDING_BALANCE',
@@ -220,7 +226,27 @@ describe('Phase 4 Expense use cases and BigInt aggregate guard', () => {
     const restoredAll = await h.useCases.unarchiveAllExpenses({ groupId, headers: ashaHeaders });
     expect(restoredAll).toEqual({ ok: true, data: { restoredCount: 1 } });
 
-    const cleared = await h.useCases.clearAllExpenses({ groupId, headers: ashaHeaders });
+    const staleClear = await h.useCases.clearAllExpenses({
+      groupId,
+      expected: { activeExpenses: 99, liveSettlements: 1 },
+      headers: ashaHeaders,
+    });
+    expect(staleClear.ok).toBe(false);
+    if (!staleClear.ok) expect(staleClear.code).toBe('STALE_VERSION');
+
+    const invalidExpectedClear = await h.useCases.clearAllExpenses({
+      groupId,
+      expected: { activeExpenses: -1, liveSettlements: 0 },
+      headers: ashaHeaders,
+    });
+    expect(invalidExpectedClear.ok).toBe(false);
+    if (!invalidExpectedClear.ok) expect(invalidExpectedClear.code).toBe('VALIDATION_FAILED');
+
+    const cleared = await h.useCases.clearAllExpenses({
+      groupId,
+      expected: { activeExpenses: 1, liveSettlements: 1 },
+      headers: ashaHeaders,
+    });
     expect(cleared).toEqual({
       ok: true,
       data: {
@@ -232,12 +258,17 @@ describe('Phase 4 Expense use cases and BigInt aggregate guard', () => {
 
     const unsettledClear = await h.useCases.clearAllExpenses({
       groupId: '00000000-0000-4000-8000-000000000088',
+      expected: { activeExpenses: 1, liveSettlements: 1 },
       headers: ashaHeaders,
     });
     expect(unsettledClear.ok).toBe(false);
     if (!unsettledClear.ok) expect(unsettledClear.code).toBe('OUTSTANDING_BALANCE');
 
-    const unauthClear = await h.useCases.clearAllExpenses({ groupId, headers: new Headers() });
+    const unauthClear = await h.useCases.clearAllExpenses({
+      groupId,
+      expected: { activeExpenses: 1, liveSettlements: 1 },
+      headers: new Headers(),
+    });
     expect(unauthClear.ok).toBe(false);
     if (!unauthClear.ok) expect(unauthClear.code).toBe('UNAUTHENTICATED');
   });

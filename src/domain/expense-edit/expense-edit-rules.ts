@@ -99,3 +99,63 @@ export function computeExpenseEffectDelta(params: {
   const after = computeNetBalances(params.newExpense ? [params.newExpense] : []);
   return diffNetBalances(before, after);
 }
+
+export type ClearAllPreconditionDecision =
+  | { allowed: true }
+  | {
+      allowed: false;
+      code: 'STALE_VERSION' | 'VALIDATION_FAILED' | 'OUTSTANDING_BALANCE';
+      message: string;
+    };
+
+/**
+ * RC-02 (step 1) & RC-04: Precondition checks executed inside the group lock before clearing
+ * or resetting settlements. Refuses stale snapshots, any archived expenses, empty groups, and
+ * unsettled balances (when live expenses exist).
+ */
+export function checkClearAllPreconditions(params: {
+  activeExpenseCount: number;
+  archivedExpenseCount: number;
+  liveSettlementCount: number;
+  expectedActiveExpenses: number;
+  expectedLiveSettlements: number;
+  netsBefore: ReadonlyMap<string, number>;
+}): ClearAllPreconditionDecision {
+  if (
+    params.activeExpenseCount !== params.expectedActiveExpenses ||
+    params.liveSettlementCount !== params.expectedLiveSettlements
+  ) {
+    return {
+      allowed: false,
+      code: 'STALE_VERSION',
+      message: 'This group changed while you were reading. Check the new totals and try again.',
+    };
+  }
+
+  if (params.archivedExpenseCount > 0) {
+    return {
+      allowed: false,
+      code: 'VALIDATION_FAILED',
+      message: 'This group has archived expenses. Restore them before clearing the group.',
+    };
+  }
+
+  if (params.activeExpenseCount === 0 && params.liveSettlementCount === 0) {
+    return {
+      allowed: false,
+      code: 'VALIDATION_FAILED',
+      message: 'There are no active expenses or settlements to clear.',
+    };
+  }
+
+  const hasUnsettledBalances = Array.from(params.netsBefore.values()).some((net) => net !== 0);
+  if (params.activeExpenseCount > 0 && hasUnsettledBalances) {
+    return {
+      allowed: false,
+      code: 'OUTSTANDING_BALANCE',
+      message: 'Settle all outstanding group balances (₹0.00) before clearing expenses.',
+    };
+  }
+
+  return { allowed: true };
+}

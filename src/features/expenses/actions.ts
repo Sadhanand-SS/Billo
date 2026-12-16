@@ -14,6 +14,7 @@ import {
   parsePercentageInputToBp,
 } from '@/domain/splits/split-engine';
 import {
+  clearAllExpensesSchema,
   createExpenseSchema,
   deleteExpenseSchema,
   groupExpensesBulkSchema,
@@ -359,13 +360,14 @@ export async function clearAllExpensesAction(
 ): Promise<
   ActionResult<{ clearedCount: number; voidedSettlementCount: number; netDelta: Record<string, number> }>
 > {
-  const parsed = groupExpensesBulkSchema.safeParse(rawInput);
+  const parsed = clearAllExpensesSchema.safeParse(rawInput);
   if (!parsed.success) {
-    return fail('VALIDATION_FAILED', 'Invalid group.');
+    return fail('VALIDATION_FAILED', 'Invalid clear-all request.');
   }
   try {
     const res = await expenseUseCases.clearAllExpenses({
       groupId: parsed.data.groupId,
+      expected: parsed.data.expected,
       headers: await headers(),
     });
     if (res.ok) {

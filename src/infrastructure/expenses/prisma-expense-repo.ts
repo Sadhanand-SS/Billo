@@ -1,6 +1,7 @@
 import type { Prisma } from '@prisma/client';
 import { type ActionResult, fail, ok } from '@/application/errors';
 import type {
+  ClearAllExpectedCounts,
   ExpenseAuditEntry,
   ExpenseAuditSnapshot,
   ExpenseMutationOutcome,
@@ -10,6 +11,7 @@ import type {
 } from '@/application/ports/expenses';
 import {
   canEditExpense,
+  checkClearAllPreconditions,
   checkFormerMemberInvariant,
 } from '@/domain/expense-edit/expense-edit-rules';
 import type { ExpenseCategoryValue } from '@/domain/expenses/categories';
@@ -787,6 +789,7 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
   async clearAllExpenses(input: {
     groupId: string;
     actorUserId: string;
+    expected: ClearAllExpectedCounts;
     now: Date;
     requestId: string;
   }): Promise<
@@ -827,37 +830,16 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
           }),
         ]);
 
-        if (existingList.length === 0 && activeSettlements.length === 0) {
-          return {
-            ok: false,
-            result: fail(
-              'VALIDATION_FAILED',
-              archivedCount > 0
-                ? 'Restore archived expenses before clearing them.'
-                : 'There are no active expenses or settlements to clear.',
-            ),
-          };
-        }
-
-        const hasUnsettledBalances = Array.from(netsBefore.values()).some((net) => net !== 0);
-        if (existingList.length > 0 && hasUnsettledBalances) {
-          return {
-            ok: false,
-            result: fail(
-              'OUTSTANDING_BALANCE',
-              'Settle all outstanding group balances (₹0.00) before clearing expenses.',
-            ),
-          };
-        }
-
-        if (existingList.length === 0 && archivedCount > 0) {
-          return {
-            ok: false,
-            result: fail(
-              'OUTSTANDING_BALANCE',
-              'Archived expenses still exist. Restore and settle them before clearing settlements.',
-            ),
-          };
+        const precondition = checkClearAllPreconditions({
+          activeExpenseCount: existingList.length,
+          archivedExpenseCount: archivedCount,
+          liveSettlementCount: activeSettlements.length,
+          expectedActiveExpenses: input.expected.activeExpenses,
+          expectedLiveSettlements: input.expected.liveSettlements,
+          netsBefore,
+        });
+        if (!precondition.allowed) {
+          return { ok: false, result: fail(precondition.code, precondition.message) };
         }
 
         const activeSet = new Set(members.filter((m) => m.status === 'ACTIVE').map((m) => m.userId));
@@ -920,6 +902,9 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
         }
 
         const netsAfter = await loadLiveGroupNetsInTx(tx, input.groupId);
+        if (Array.from(netsAfter.values()).some((net) => net !== 0)) {
+          throw new Error('CLEAR_ALL_NOT_ZERO');
+        }
         const totalNetDelta = diffNetBalances(netsBefore, netsAfter);
 
         const auditRows: Prisma.AuditEventCreateManyInput[] = [

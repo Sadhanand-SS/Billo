@@ -6,6 +6,7 @@ import type {
   LoggerPort,
 } from '@/application/ports/auth';
 import type {
+  ClearAllExpectedCounts,
   ExpenseAuditEntry,
   ExpenseMutationOutcome,
   ExpenseRepositoryPort,
@@ -376,6 +377,7 @@ export function createExpenseUseCases(deps: ExpenseUseCaseDeps) {
 
     async clearAllExpenses(input: {
       groupId: string;
+      expected: ClearAllExpectedCounts;
       headers: Headers;
     }): Promise<
       ActionResult<{ clearedCount: number; voidedSettlementCount: number; netDelta: Record<string, number> }>
@@ -389,10 +391,19 @@ export function createExpenseUseCases(deps: ExpenseUseCaseDeps) {
       if (!UUID_REGEX.test(input.groupId)) {
         return fail('NOT_A_MEMBER', "This group isn't available to you.");
       }
+      if (
+        !Number.isInteger(input.expected.activeExpenses) ||
+        input.expected.activeExpenses < 0 ||
+        !Number.isInteger(input.expected.liveSettlements) ||
+        input.expected.liveSettlements < 0
+      ) {
+        return fail('VALIDATION_FAILED', 'Invalid expected group counts.');
+      }
 
       const result = await deps.expenseRepo.clearAllExpenses({
         groupId: input.groupId,
         actorUserId: session.user.id,
+        expected: input.expected,
         now,
         requestId,
       });

@@ -6,6 +6,7 @@ import { computeEqualSplit } from '../splits/split-engine';
 import { toPaise } from '../money/paise';
 import {
   canEditExpense,
+  checkClearAllPreconditions,
   checkFormerMemberInvariant,
   computeExpenseEffectDelta,
 } from './expense-edit-rules';
@@ -163,5 +164,111 @@ describe('expense edit & delete domain rules (§7.4 X1-X6, INV-11, OD-2a)', () =
     if (!blockedDelete.allowed) {
       expect(blockedDelete.code).toBe('FORMER_MEMBER_AFFECTED');
     }
+  });
+
+  it('RC-02 step 1 & RC-04: clear-all preconditions refuse stale counts, any archived expenses, empty groups, and unsettled nets', () => {
+    const zeroNets = new Map([
+      ['asha', 0],
+      ['bharat', 0],
+    ]);
+    const unsettledNets = new Map([
+      ['asha', 50_000],
+      ['bharat', -50_000],
+    ]);
+
+    // Stale counts rejected before other checks
+    expect(
+      checkClearAllPreconditions({
+        activeExpenseCount: 2,
+        archivedExpenseCount: 0,
+        liveSettlementCount: 1,
+        expectedActiveExpenses: 1,
+        expectedLiveSettlements: 1,
+        netsBefore: zeroNets,
+      }),
+    ).toMatchObject({ allowed: false, code: 'STALE_VERSION' });
+
+    expect(
+      checkClearAllPreconditions({
+        activeExpenseCount: 1,
+        archivedExpenseCount: 0,
+        liveSettlementCount: 2,
+        expectedActiveExpenses: 1,
+        expectedLiveSettlements: 1,
+        netsBefore: zeroNets,
+      }),
+    ).toMatchObject({ allowed: false, code: 'STALE_VERSION' });
+
+    // RC-02 step 1: Any archived expense blocks clearing even if active expenses are settled
+    expect(
+      checkClearAllPreconditions({
+        activeExpenseCount: 1,
+        archivedExpenseCount: 1,
+        liveSettlementCount: 1,
+        expectedActiveExpenses: 1,
+        expectedLiveSettlements: 1,
+        netsBefore: zeroNets,
+      }),
+    ).toMatchObject({ allowed: false, code: 'VALIDATION_FAILED' });
+
+    // Even when active=0 and liveSettlements=1, archived expenses block clearing
+    expect(
+      checkClearAllPreconditions({
+        activeExpenseCount: 0,
+        archivedExpenseCount: 1,
+        liveSettlementCount: 1,
+        expectedActiveExpenses: 0,
+        expectedLiveSettlements: 1,
+        netsBefore: unsettledNets,
+      }),
+    ).toMatchObject({ allowed: false, code: 'VALIDATION_FAILED' });
+
+    // Empty active + empty settlements rejected
+    expect(
+      checkClearAllPreconditions({
+        activeExpenseCount: 0,
+        archivedExpenseCount: 0,
+        liveSettlementCount: 0,
+        expectedActiveExpenses: 0,
+        expectedLiveSettlements: 0,
+        netsBefore: zeroNets,
+      }),
+    ).toMatchObject({ allowed: false, code: 'VALIDATION_FAILED' });
+
+    // Unsettled balances with active expenses rejected
+    expect(
+      checkClearAllPreconditions({
+        activeExpenseCount: 1,
+        archivedExpenseCount: 0,
+        liveSettlementCount: 0,
+        expectedActiveExpenses: 1,
+        expectedLiveSettlements: 0,
+        netsBefore: unsettledNets,
+      }),
+    ).toMatchObject({ allowed: false, code: 'OUTSTANDING_BALANCE' });
+
+    // Settled active expenses with no archived expenses allowed
+    expect(
+      checkClearAllPreconditions({
+        activeExpenseCount: 2,
+        archivedExpenseCount: 0,
+        liveSettlementCount: 1,
+        expectedActiveExpenses: 2,
+        expectedLiveSettlements: 1,
+        netsBefore: zeroNets,
+      }),
+    ).toEqual({ allowed: true });
+
+    // Resetting orphaned settlements (active=0, archived=0, liveSettlements>0) allowed
+    expect(
+      checkClearAllPreconditions({
+        activeExpenseCount: 0,
+        archivedExpenseCount: 0,
+        liveSettlementCount: 1,
+        expectedActiveExpenses: 0,
+        expectedLiveSettlements: 1,
+        netsBefore: unsettledNets,
+      }),
+    ).toEqual({ allowed: true });
   });
 });

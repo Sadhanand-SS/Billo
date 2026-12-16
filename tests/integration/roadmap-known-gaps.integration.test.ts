@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { prisma } from '@/infrastructure/db/prisma';
 import {
   buildEqualSplits,
@@ -9,271 +9,376 @@ import {
   uuid,
 } from './helpers';
 
+const NOW = new Date('2026-12-15T12:00:00Z');
+
 describe('Known failing DB-level review findings (Batches 3 & 4 target specs)', () => {
   afterAll(async () => {
     await disconnectPrismaAfterTests();
   });
 
-  it.fails('F-01: archiving expenses removes them from ledger, dashboard, and analytics totals', async () => {
-    const { groupId, owner, members } = await seedGroupWithMembers(['Asha', 'Bharat']);
-    const bharat = members[1]!;
-    const now = new Date('2026-12-15T12:00:00Z');
+  describe('F-01: archived expenses must not count in balances, dashboard, or analytics', () => {
+    let groupId: string;
+    let ownerId: string;
+    let bharatId: string;
 
-    await testRepos.expenses.createExpense({
-      groupId,
-      actorUserId: owner.id,
-      payerUserId: owner.id,
-      amountPaise: 100_000,
-      expenseDate: '2026-12-15',
-      category: 'FOOD_AND_DRINKS',
-      description: 'Archived dinner',
-      splitMethod: 'EQUAL',
-      splits: buildEqualSplits(100_000, [owner.id, bharat.id]),
-      requestId: uuid(),
-    });
+    beforeAll(async () => {
+      const seeded = await seedGroupWithMembers(['Asha', 'Bharat']);
+      groupId = seeded.groupId;
+      ownerId = seeded.owner.id;
+      bharatId = seeded.members[1]!.id;
 
-    await testRepos.expenses.archiveAllExpenses({ groupId, actorUserId: owner.id, now });
-
-    const ledger = await testRepos.ledger.getGroupLedger(groupId, owner.id);
-    expect(ledger.ok).toBe(true);
-    if (ledger.ok) {
-      expect(ledger.data.totalSpendingPaise).toBe(0);
-    }
-    expect(await netsOf(groupId, owner.id)).toEqual({
-      [owner.id]: 0,
-      [bharat.id]: 0,
-    });
-
-    const dash = await testRepos.ledger.getDashboardPosition(owner.id);
-    expect(dash.totalOwedToMePaise).toBe(0);
-
-    const analytics = await testRepos.analytics.getAnalyticsReport({
-      actorUserId: owner.id,
-      criteria: { groupId },
-    });
-    expect(analytics.ok).toBe(true);
-    if (analytics.ok) {
-      expect(analytics.data.totalSpendingPaise).toBe(0);
-    }
-  });
-
-  it.fails('F-03: archiving a settled group also archives its settlements so they cannot be voided independently', async () => {
-    const { groupId, owner, members } = await seedGroupWithMembers(['Asha', 'Bharat']);
-    const bharat = members[1]!;
-    const now = new Date('2026-12-15T12:00:00Z');
-
-    await testRepos.expenses.createExpense({
-      groupId,
-      actorUserId: owner.id,
-      payerUserId: owner.id,
-      amountPaise: 100_000,
-      expenseDate: '2026-12-15',
-      category: 'STAY',
-      description: 'Trip',
-      splitMethod: 'EQUAL',
-      splits: buildEqualSplits(100_000, [owner.id, bharat.id]),
-      requestId: uuid(),
-    });
-    const set = await testRepos.settlements.createSettlement({
-      groupId,
-      actorUserId: bharat.id,
-      fromUserId: bharat.id,
-      toUserId: owner.id,
-      amountPaise: 50_000,
-      settledOn: '2026-12-15',
-      note: null,
-      idempotencyKey: uuid(),
-      confirmDuplicate: false,
-      now,
-      requestId: uuid(),
-    });
-    expect(set.ok).toBe(true);
-    if (!set.ok) return;
-
-    await testRepos.expenses.archiveAllExpenses({ groupId, actorUserId: owner.id, now });
-
-    // Voiding a settlement archived alongside its expenses must be refused until restored (§6.7, §6.9)
-    const voidRes = await testRepos.settlements.voidSettlement({
-      groupId,
-      settlementId: set.data.id,
-      actorUserId: owner.id,
-      voidReason: 'Should require restore first',
-      now,
-      requestId: uuid(),
-    });
-    expect(voidRes.ok).toBe(false);
-  });
-
-  it.fails('F-06: voiding a settlement involving a departed member is refused with FORMER_MEMBER_AFFECTED', async () => {
-    const { groupId, owner, members } = await seedGroupWithMembers(['Asha', 'Bharat']);
-    const bharat = members[1]!;
-    const now = new Date('2026-12-15T12:00:00Z');
-
-    await testRepos.expenses.createExpense({
-      groupId,
-      actorUserId: owner.id,
-      payerUserId: owner.id,
-      amountPaise: 100_000,
-      expenseDate: '2026-12-15',
-      category: 'FOOD_AND_DRINKS',
-      description: 'Dinner',
-      splitMethod: 'EQUAL',
-      splits: buildEqualSplits(100_000, [owner.id, bharat.id]),
-      requestId: uuid(),
-    });
-    const set = await testRepos.settlements.createSettlement({
-      groupId,
-      actorUserId: bharat.id,
-      fromUserId: bharat.id,
-      toUserId: owner.id,
-      amountPaise: 50_000,
-      settledOn: '2026-12-15',
-      note: null,
-      idempotencyKey: uuid(),
-      confirmDuplicate: false,
-      now,
-      requestId: uuid(),
-    });
-    expect(set.ok).toBe(true);
-    if (!set.ok) return;
-
-    const left = await testRepos.groups.leaveGroup({
-      groupId,
-      actorUserId: bharat.id,
-      requestId: uuid(),
-      now,
-    });
-    expect(left.ok).toBe(true);
-
-    const voidRes = await testRepos.settlements.voidSettlement({
-      groupId,
-      settlementId: set.data.id,
-      actorUserId: owner.id,
-      voidReason: 'Test void after leave',
-      now,
-      requestId: uuid(),
-    });
-    expect(voidRes).toMatchObject({ ok: false, code: 'FORMER_MEMBER_AFFECTED' });
-  });
-
-  it.fails('F-07: archiveAll and unarchiveAll write EXPENSES_ARCHIVED and EXPENSES_RESTORED audit events', async () => {
-    const { groupId, owner, members } = await seedGroupWithMembers(['Asha', 'Bharat']);
-    const bharat = members[1]!;
-    const now = new Date('2026-12-15T12:00:00Z');
-
-    await testRepos.expenses.createExpense({
-      groupId,
-      actorUserId: owner.id,
-      payerUserId: owner.id,
-      amountPaise: 40_000,
-      expenseDate: '2026-12-15',
-      category: 'TRANSPORT',
-      description: 'Cab',
-      splitMethod: 'EQUAL',
-      splits: buildEqualSplits(40_000, [owner.id, bharat.id]),
-      requestId: uuid(),
-    });
-
-    await testRepos.expenses.archiveAllExpenses({ groupId, actorUserId: owner.id, now });
-    await testRepos.expenses.unarchiveAllExpenses({ groupId, actorUserId: owner.id });
-
-    const expEvents = await prisma.auditEvent.findMany({
-      where: {
+      const created = await testRepos.expenses.createExpense({
         groupId,
-        action: { in: ['EXPENSE_CREATED', 'EXPENSES_ARCHIVED', 'EXPENSES_RESTORED'] as never },
-      },
+        actorUserId: ownerId,
+        payerUserId: ownerId,
+        amountPaise: 100_000,
+        expenseDate: '2026-12-15',
+        category: 'FOOD_AND_DRINKS',
+        description: 'Archived dinner',
+        splitMethod: 'EQUAL',
+        splits: buildEqualSplits(100_000, [ownerId, bharatId]),
+        requestId: uuid(),
+      });
+      if (!created.ok) throw new Error(`Setup createExpense failed: ${created.message}`);
+
+      const preLedger = await testRepos.ledger.getGroupLedger(groupId, ownerId);
+      if (!preLedger.ok || preLedger.data.totalSpendingPaise !== 100_000) {
+        throw new Error('Expected ₹1,000 spending before archiving');
+      }
+
+      const archived = await testRepos.expenses.archiveAllExpenses({
+        groupId,
+        actorUserId: ownerId,
+        now: NOW,
+      });
+      if (!archived.ok || archived.data.archivedCount !== 1) {
+        throw new Error('Setup archiveAllExpenses failed');
+      }
     });
-    expect(expEvents).toHaveLength(3);
+
+    it.fails('F-01: archiving expenses removes them from ledger, dashboard, and analytics totals', async () => {
+      const ledger = await testRepos.ledger.getGroupLedger(groupId, ownerId);
+      expect(ledger.ok).toBe(true);
+      if (ledger.ok) {
+        expect(ledger.data.totalSpendingPaise).toBe(0);
+      }
+      expect(await netsOf(groupId, ownerId)).toEqual({
+        [ownerId]: 0,
+        [bharatId]: 0,
+      });
+
+      const dash = await testRepos.ledger.getDashboardPosition(ownerId);
+      expect(dash.totalOwedToMePaise).toBe(0);
+
+      const analytics = await testRepos.analytics.getAnalyticsReport({
+        actorUserId: ownerId,
+        criteria: { groupId },
+      });
+      expect(analytics.ok).toBe(true);
+      if (analytics.ok) {
+        expect(analytics.data.totalSpendingPaise).toBe(0);
+      }
+    });
   });
 
-  it.fails('F-19: clearAll succeeds when a former member is at ₹0.00 net balance', async () => {
-    const { groupId, owner, members } = await seedGroupWithMembers(['Asha', 'Bharat']);
-    const bharat = members[1]!;
-    const now = new Date('2026-12-15T12:00:00Z');
+  describe('F-03: settlements must be archived with expenses and cannot be voided while archived', () => {
+    let groupId: string;
+    let ownerId: string;
+    let settlementId: string;
 
-    await testRepos.expenses.createExpense({
-      groupId,
-      actorUserId: owner.id,
-      payerUserId: owner.id,
-      amountPaise: 60_000,
-      expenseDate: '2026-12-15',
-      category: 'FOOD_AND_DRINKS',
-      description: 'Settled pizza',
-      splitMethod: 'EQUAL',
-      splits: buildEqualSplits(60_000, [owner.id, bharat.id]),
-      requestId: uuid(),
-    });
-    await testRepos.settlements.createSettlement({
-      groupId,
-      actorUserId: bharat.id,
-      fromUserId: bharat.id,
-      toUserId: owner.id,
-      amountPaise: 30_000,
-      settledOn: '2026-12-15',
-      note: null,
-      idempotencyKey: uuid(),
-      confirmDuplicate: false,
-      now,
-      requestId: uuid(),
-    });
-    await testRepos.groups.leaveGroup({ groupId, actorUserId: bharat.id, requestId: uuid(), now });
+    beforeAll(async () => {
+      const seeded = await seedGroupWithMembers(['Asha', 'Bharat']);
+      groupId = seeded.groupId;
+      ownerId = seeded.owner.id;
+      const bharatId = seeded.members[1]!.id;
 
-    const cleared = await testRepos.expenses.clearAllExpenses({
-      groupId,
-      actorUserId: owner.id,
-      expected: { activeExpenses: 1, liveSettlements: 1 },
-      now,
-      requestId: uuid(),
+      const exp = await testRepos.expenses.createExpense({
+        groupId,
+        actorUserId: ownerId,
+        payerUserId: ownerId,
+        amountPaise: 100_000,
+        expenseDate: '2026-12-15',
+        category: 'STAY',
+        description: 'Trip',
+        splitMethod: 'EQUAL',
+        splits: buildEqualSplits(100_000, [ownerId, bharatId]),
+        requestId: uuid(),
+      });
+      if (!exp.ok) throw new Error(`Setup createExpense failed: ${exp.message}`);
+
+      const set = await testRepos.settlements.createSettlement({
+        groupId,
+        actorUserId: bharatId,
+        fromUserId: bharatId,
+        toUserId: ownerId,
+        amountPaise: 50_000,
+        settledOn: '2026-12-15',
+        note: null,
+        idempotencyKey: uuid(),
+        confirmDuplicate: false,
+        now: NOW,
+        requestId: uuid(),
+      });
+      if (!set.ok) throw new Error(`Setup createSettlement failed: ${set.message}`);
+      settlementId = set.data.id;
+
+      const archived = await testRepos.expenses.archiveAllExpenses({
+        groupId,
+        actorUserId: ownerId,
+        now: NOW,
+      });
+      if (!archived.ok) throw new Error(`Setup archiveAllExpenses failed: ${archived.message}`);
     });
-    expect(cleared.ok).toBe(true);
+
+    it.fails('F-03: voiding an archived settlement is refused with VALIDATION_FAILED until restored', async () => {
+      const voidRes = await testRepos.settlements.voidSettlement({
+        groupId,
+        settlementId,
+        actorUserId: ownerId,
+        voidReason: 'Should require restore first',
+        now: NOW,
+        requestId: uuid(),
+      });
+      expect(voidRes).toMatchObject({ ok: false, code: 'VALIDATION_FAILED' });
+    });
   });
 
-  it.fails('F-20: editing or deleting an archived expense is refused until restored', async () => {
-    const { groupId, owner, members } = await seedGroupWithMembers(['Asha', 'Bharat']);
-    const bharat = members[1]!;
-    const now = new Date('2026-12-15T12:00:00Z');
+  describe('F-06: voiding a settlement involving a departed member must be refused', () => {
+    let groupId: string;
+    let ownerId: string;
+    let settlementId: string;
 
-    const exp = await testRepos.expenses.createExpense({
-      groupId,
-      actorUserId: owner.id,
-      payerUserId: owner.id,
-      amountPaise: 20_000,
-      expenseDate: '2026-12-15',
-      category: 'OTHER',
-      description: 'Archived item',
-      splitMethod: 'EQUAL',
-      splits: buildEqualSplits(20_000, [owner.id, bharat.id]),
-      requestId: uuid(),
+    beforeAll(async () => {
+      const seeded = await seedGroupWithMembers(['Asha', 'Bharat']);
+      groupId = seeded.groupId;
+      ownerId = seeded.owner.id;
+      const bharatId = seeded.members[1]!.id;
+
+      const exp = await testRepos.expenses.createExpense({
+        groupId,
+        actorUserId: ownerId,
+        payerUserId: ownerId,
+        amountPaise: 100_000,
+        expenseDate: '2026-12-15',
+        category: 'FOOD_AND_DRINKS',
+        description: 'Dinner',
+        splitMethod: 'EQUAL',
+        splits: buildEqualSplits(100_000, [ownerId, bharatId]),
+        requestId: uuid(),
+      });
+      if (!exp.ok) throw new Error(`Setup createExpense failed: ${exp.message}`);
+
+      const set = await testRepos.settlements.createSettlement({
+        groupId,
+        actorUserId: bharatId,
+        fromUserId: bharatId,
+        toUserId: ownerId,
+        amountPaise: 50_000,
+        settledOn: '2026-12-15',
+        note: null,
+        idempotencyKey: uuid(),
+        confirmDuplicate: false,
+        now: NOW,
+        requestId: uuid(),
+      });
+      if (!set.ok) throw new Error(`Setup createSettlement failed: ${set.message}`);
+      settlementId = set.data.id;
+
+      const left = await testRepos.groups.leaveGroup({
+        groupId,
+        actorUserId: bharatId,
+        requestId: uuid(),
+        now: NOW,
+      });
+      if (!left.ok) throw new Error(`Setup leaveGroup failed: ${left.message}`);
     });
-    expect(exp.ok).toBe(true);
-    if (!exp.ok) return;
 
-    await testRepos.expenses.archiveAllExpenses({ groupId, actorUserId: owner.id, now });
-
-    const updateRes = await testRepos.expenses.updateExpense({
-      groupId,
-      expenseId: exp.data.id,
-      expectedVersion: 1,
-      actorUserId: owner.id,
-      payerUserId: owner.id,
-      amountPaise: 25_000,
-      expenseDate: '2026-12-15',
-      category: 'OTHER',
-      description: 'Sneaky edit',
-      splitMethod: 'EQUAL',
-      splits: buildEqualSplits(25_000, [owner.id, bharat.id]),
-      requestId: uuid(),
+    it.fails('F-06: voiding a settlement involving a departed member returns FORMER_MEMBER_AFFECTED', async () => {
+      const voidRes = await testRepos.settlements.voidSettlement({
+        groupId,
+        settlementId,
+        actorUserId: ownerId,
+        voidReason: 'Test void after leave',
+        now: NOW,
+        requestId: uuid(),
+      });
+      expect(voidRes).toMatchObject({ ok: false, code: 'FORMER_MEMBER_AFFECTED' });
     });
-    expect(updateRes.ok).toBe(false);
+  });
 
-    const deleteRes = await testRepos.expenses.deleteExpense({
-      groupId,
-      expenseId: exp.data.id,
-      expectedVersion: 1,
-      actorUserId: owner.id,
-      now,
-      requestId: uuid(),
+  describe('F-07: archiveAll and unarchiveAll must record audit events', () => {
+    let groupId: string;
+
+    beforeAll(async () => {
+      const seeded = await seedGroupWithMembers(['Asha', 'Bharat']);
+      groupId = seeded.groupId;
+      const ownerId = seeded.owner.id;
+      const bharatId = seeded.members[1]!.id;
+
+      const exp = await testRepos.expenses.createExpense({
+        groupId,
+        actorUserId: ownerId,
+        payerUserId: ownerId,
+        amountPaise: 40_000,
+        expenseDate: '2026-12-15',
+        category: 'TRANSPORT',
+        description: 'Cab',
+        splitMethod: 'EQUAL',
+        splits: buildEqualSplits(40_000, [ownerId, bharatId]),
+        requestId: uuid(),
+      });
+      if (!exp.ok) throw new Error(`Setup createExpense failed: ${exp.message}`);
+
+      const archived = await testRepos.expenses.archiveAllExpenses({
+        groupId,
+        actorUserId: ownerId,
+        now: NOW,
+      });
+      if (!archived.ok) throw new Error(`Setup archiveAllExpenses failed: ${archived.message}`);
+
+      const restored = await testRepos.expenses.unarchiveAllExpenses({
+        groupId,
+        actorUserId: ownerId,
+      });
+      if (!restored.ok) throw new Error(`Setup unarchiveAllExpenses failed: ${restored.message}`);
     });
-    expect(deleteRes.ok).toBe(false);
+
+    it.fails('F-07: archiveAll and unarchiveAll write EXPENSES_ARCHIVED and EXPENSES_RESTORED audit events', async () => {
+      // Query without invalid enum literals in SQL so PostgreSQL executes normally
+      const events = await prisma.auditEvent.findMany({
+        where: { groupId },
+        orderBy: { id: 'asc' },
+      });
+      const actions = events.map((e) => String(e.action));
+      expect(actions).toContain('EXPENSES_ARCHIVED');
+      expect(actions).toContain('EXPENSES_RESTORED');
+    });
+  });
+
+  describe('F-19: clearAll must allow groups whose former members are already at ₹0.00', () => {
+    let groupId: string;
+    let ownerId: string;
+
+    beforeAll(async () => {
+      const seeded = await seedGroupWithMembers(['Asha', 'Bharat']);
+      groupId = seeded.groupId;
+      ownerId = seeded.owner.id;
+      const bharatId = seeded.members[1]!.id;
+
+      const exp = await testRepos.expenses.createExpense({
+        groupId,
+        actorUserId: ownerId,
+        payerUserId: ownerId,
+        amountPaise: 60_000,
+        expenseDate: '2026-12-15',
+        category: 'FOOD_AND_DRINKS',
+        description: 'Settled pizza',
+        splitMethod: 'EQUAL',
+        splits: buildEqualSplits(60_000, [ownerId, bharatId]),
+        requestId: uuid(),
+      });
+      if (!exp.ok) throw new Error(`Setup createExpense failed: ${exp.message}`);
+
+      const set = await testRepos.settlements.createSettlement({
+        groupId,
+        actorUserId: bharatId,
+        fromUserId: bharatId,
+        toUserId: ownerId,
+        amountPaise: 30_000,
+        settledOn: '2026-12-15',
+        note: null,
+        idempotencyKey: uuid(),
+        confirmDuplicate: false,
+        now: NOW,
+        requestId: uuid(),
+      });
+      if (!set.ok) throw new Error(`Setup createSettlement failed: ${set.message}`);
+
+      const left = await testRepos.groups.leaveGroup({
+        groupId,
+        actorUserId: bharatId,
+        requestId: uuid(),
+        now: NOW,
+      });
+      if (!left.ok) throw new Error(`Setup leaveGroup failed: ${left.message}`);
+    });
+
+    it.fails('F-19: clearAll succeeds when a former member is at ₹0.00 net balance', async () => {
+      const cleared = await testRepos.expenses.clearAllExpenses({
+        groupId,
+        actorUserId: ownerId,
+        expected: { activeExpenses: 1, liveSettlements: 1 },
+        now: NOW,
+        requestId: uuid(),
+      });
+      expect(cleared).toMatchObject({
+        ok: true,
+        data: { clearedCount: 1, voidedSettlementCount: 1 },
+      });
+    });
+  });
+
+  describe('F-20: archived expenses cannot be edited or deleted directly until restored', () => {
+    let groupId: string;
+    let ownerId: string;
+    let bharatId: string;
+    let expenseId: string;
+
+    beforeAll(async () => {
+      const seeded = await seedGroupWithMembers(['Asha', 'Bharat']);
+      groupId = seeded.groupId;
+      ownerId = seeded.owner.id;
+      bharatId = seeded.members[1]!.id;
+
+      const exp = await testRepos.expenses.createExpense({
+        groupId,
+        actorUserId: ownerId,
+        payerUserId: ownerId,
+        amountPaise: 20_000,
+        expenseDate: '2026-12-15',
+        category: 'OTHER',
+        description: 'Archived item',
+        splitMethod: 'EQUAL',
+        splits: buildEqualSplits(20_000, [ownerId, bharatId]),
+        requestId: uuid(),
+      });
+      if (!exp.ok) throw new Error(`Setup createExpense failed: ${exp.message}`);
+      expenseId = exp.data.id;
+
+      const archived = await testRepos.expenses.archiveAllExpenses({
+        groupId,
+        actorUserId: ownerId,
+        now: NOW,
+      });
+      if (!archived.ok) throw new Error(`Setup archiveAllExpenses failed: ${archived.message}`);
+    });
+
+    it.fails('F-20: editing or deleting an archived expense is refused with STALE_VERSION until restored', async () => {
+      const updateRes = await testRepos.expenses.updateExpense({
+        groupId,
+        expenseId,
+        expectedVersion: 1,
+        actorUserId: ownerId,
+        payerUserId: ownerId,
+        amountPaise: 25_000,
+        expenseDate: '2026-12-15',
+        category: 'OTHER',
+        description: 'Sneaky edit',
+        splitMethod: 'EQUAL',
+        splits: buildEqualSplits(25_000, [ownerId, bharatId]),
+        requestId: uuid(),
+      });
+      expect(updateRes).toMatchObject({ ok: false, code: 'STALE_VERSION' });
+
+      const deleteRes = await testRepos.expenses.deleteExpense({
+        groupId,
+        expenseId,
+        expectedVersion: 1,
+        actorUserId: ownerId,
+        now: NOW,
+        requestId: uuid(),
+      });
+      expect(deleteRes).toMatchObject({ ok: false, code: 'STALE_VERSION' });
+    });
   });
 });

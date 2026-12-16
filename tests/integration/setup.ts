@@ -10,3 +10,4 @@ if (!validatedUrl) {
 }
 
 process.env.DATABASE_URL = validatedUrl;
+process.env.DIRECT_URL = validatedUrl;

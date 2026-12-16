@@ -25,10 +25,12 @@ export function SignUpForm({
   nextPath,
   registrationMode = 'INVITE_REQUIRED',
   inviteToken,
+  rateLimited = false,
 }: {
   nextPath?: string;
   registrationMode?: 'BOOTSTRAP' | 'INVITED' | 'INVITE_REQUIRED';
   inviteToken?: string | null;
+  rateLimited?: boolean;
 }) {
   const safeNext = safeNextPath(nextPath);
   const router = useRouter();
@@ -53,8 +55,10 @@ export function SignUpForm({
           </Typography>
         </Box>
 
-        <Alert severity="info">
-          Ask a group member to send you an invite link, or sign in if you already have an account.
+        <Alert severity={rateLimited ? 'warning' : 'info'}>
+          {rateLimited
+            ? 'Too many invitation checks from this connection. Try again in a few minutes.'
+            : 'Ask a group member to send you an invite link, or sign in if you already have an account.'}
         </Alert>
 
         <Button

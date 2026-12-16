@@ -17,6 +17,7 @@ import { NodeTokenCrypto } from '@/infrastructure/crypto/node-crypto';
 import { StructuredJsonLogger, SystemClock, UuidGenerator } from '@/infrastructure/logging/json-logger';
 import { PrismaUserPreferenceRepository } from '@/infrastructure/preferences/prisma-user-preference-repo';
 import { extractInviteTokenFromNextPath } from '@/domain/auth/safe-next-path';
+import { INVITATION_LOOKUP_RATE_LIMIT } from '@/domain/invitations/invitation-state';
 import { canRegister } from '@/domain/policies/can-register';
 import { isOwnerEmail } from '@/domain/policies/is-owner-email';
 
@@ -92,15 +93,29 @@ export function isConfiguredOwner(email: string): boolean {
   return isOwnerEmail(email, process.env.BILLO_OWNER_EMAIL);
 }
 
-export async function getSignUpPageGate(nextPath: string | undefined): Promise<{
+export async function getSignUpPageGate(
+  nextPath: string | undefined,
+  clientIp = '127.0.0.1',
+): Promise<{
   mode: 'BOOTSTRAP' | 'INVITED' | 'INVITE_REQUIRED';
   inviteToken: string | null;
+  rateLimited?: boolean;
 }> {
   const inviteToken = extractInviteTokenFromNextPath(nextPath);
   if (inviteToken) {
+    const now = clock.now();
+    const limit = await rateLimiter.consume(
+      `invite-lookup:ip:${clientIp}`,
+      INVITATION_LOOKUP_RATE_LIMIT.max,
+      INVITATION_LOOKUP_RATE_LIMIT.windowMs,
+      now,
+    );
+    if (!limit.allowed) {
+      return { mode: 'INVITE_REQUIRED', inviteToken: null, rateLimited: true };
+    }
     const valid = await registrationGate.isValidInviteTokenHash(
       tokenCrypto.sha256Hex(inviteToken),
-      clock.now(),
+      now,
     );
     if (valid) {
       return { mode: 'INVITED', inviteToken };

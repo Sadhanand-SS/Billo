@@ -5,7 +5,12 @@ import { prisma } from '@/infrastructure/db/prisma';
 
 const DEFAULT_BOOTSTRAP_LOCK_TIMEOUT_MS = 120_000;
 const BOOTSTRAP_LOCK_MAX_WAIT_MS = 10_000;
+const DEFAULT_BOOTSTRAP_WAIT_TIMEOUT_MS = 45_000;
+const BOOTSTRAP_POLL_BASE_MS = 40;
+const BOOTSTRAP_POLL_MAX_MS = 150;
 export const INVITE_REGISTRATION_RESERVATION_TTL_MS = 15 * 60 * 1000;
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export function inviteReservationRange(invitationId: string): {
   prefix: string;
@@ -19,13 +24,19 @@ export function inviteReservationRange(invitationId: string): {
 
 export class PostgresRegistrationGate implements RegistrationGatePort {
   private readonly bootstrapLockTimeoutMs: number;
+  private readonly bootstrapLockWaitMs: number;
 
   constructor(
     private readonly db: PrismaClient = prisma,
-    options?: { bootstrapLockTimeoutMs?: number },
+    options?: {
+      bootstrapLockTimeoutMs?: number;
+      bootstrapLockWaitMs?: number;
+    },
   ) {
     this.bootstrapLockTimeoutMs =
       options?.bootstrapLockTimeoutMs ?? DEFAULT_BOOTSTRAP_LOCK_TIMEOUT_MS;
+    this.bootstrapLockWaitMs =
+      options?.bootstrapLockWaitMs ?? DEFAULT_BOOTSTRAP_WAIT_TIMEOUT_MS;
   }
 
   async isValidInviteTokenHash(tokenHash: string, now: Date): Promise<boolean> {
@@ -190,20 +201,52 @@ export class PostgresRegistrationGate implements RegistrationGatePort {
   }
 
   /**
-   * Acquires a PostgreSQL transaction-level advisory lock for the entire duration of
-   * first-account user creation, avoiding wall-clock TTL expiry and Node.js clock skew.
+   * Acquires a PostgreSQL transaction-level advisory lock via non-blocking `pg_try_advisory_xact_lock`
+   * with bounded backoff OUTSIDE transactions. Only the active winner holds a pool connection while
+   * creating the first user, preventing pool exhaustion/starvation across concurrent callers.
    */
   async withBootstrapLock<T>(fn: (isFirstUserLocked: boolean) => Promise<T>): Promise<T> {
-    return this.db.$transaction(
-      async (tx) => {
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('billo:bootstrap:lock'))`;
-        const userCount = await tx.user.count();
-        const result = await fn(userCount === 0);
-        // Assert transaction remained active across Better Auth's separate pooled DB calls.
-        await tx.$executeRaw`SELECT 1`;
-        return result;
-      },
-      { maxWait: BOOTSTRAP_LOCK_MAX_WAIT_MS, timeout: this.bootstrapLockTimeoutMs },
-    );
+    const deadline = Date.now() + this.bootstrapLockWaitMs;
+    let attempt = 0;
+
+    while (true) {
+      let acquired = false;
+      let callbackResult: T | undefined;
+
+      await this.db.$transaction(
+        async (tx) => {
+          const rows = await tx.$queryRaw<Array<{ acquired: boolean }>>`
+            SELECT pg_try_advisory_xact_lock(hashtext('billo:bootstrap:lock')) AS acquired
+          `;
+          if (!rows[0]?.acquired) {
+            return;
+          }
+          acquired = true;
+          const userCount = await tx.user.count();
+          callbackResult = await fn(userCount === 0);
+          // Assert transaction stayed active through Better Auth's separate pooled DB calls.
+          await tx.$executeRaw`SELECT 1`;
+        },
+        { maxWait: BOOTSTRAP_LOCK_MAX_WAIT_MS, timeout: this.bootstrapLockTimeoutMs },
+      );
+
+      if (acquired) {
+        return callbackResult as T;
+      }
+
+      if (await this.hasAnyUser()) {
+        return fn(false);
+      }
+
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        return fn(false);
+      }
+
+      attempt += 1;
+      const backoff = Math.min(BOOTSTRAP_POLL_MAX_MS, BOOTSTRAP_POLL_BASE_MS * attempt);
+      const jitter = Math.floor(Math.random() * 20);
+      await sleep(Math.min(remainingMs, backoff + jitter));
+    }
   }
 }

@@ -588,4 +588,82 @@ describe('Auth use cases (FR-AUTH-1..10, DR-001, DR-002)', () => {
     });
     expect(validRes.ok).toBe(true);
   });
+
+  it('preserves invitation reservation and returns success if bindInviteSlotToUser fails after signup', async () => {
+    const h = createTestHarness();
+    await h.registerUser({
+      name: 'Owner',
+      email: 'owner@billo.test',
+      password: 'owner-password-123',
+      clientIp: '1.1.1.1',
+      headers: new Headers(),
+    });
+
+    const oneUse = 'bind_fail_one_use_token_1234567890';
+    h.seedValidInviteToken(oneUse, 1);
+
+    let releaseCalled = false;
+    const flakyBindGate: RegistrationGatePort = {
+      isValidInviteTokenHash: (hash, now) => h.registrationGate.isValidInviteTokenHash(hash, now),
+      reserveInviteSlot: (hash, rid, now) => h.registrationGate.reserveInviteSlot(hash, rid, now),
+      releaseInviteSlot: async (invId, rid) => {
+        releaseCalled = true;
+        return h.registrationGate.releaseInviteSlot(invId, rid);
+      },
+      bindInviteSlotToUser: async () => {
+        throw new Error('transient DB glitch during reservation bind');
+      },
+      hasAnyUser: () => h.registrationGate.hasAnyUser(),
+      withBootstrapLock: (fn) => h.registrationGate.withBootstrapLock(fn),
+    };
+
+    const registerWithBindFail = createRegisterUserUseCase({
+      authProvider: h.authProvider,
+      rateLimiter: h.rateLimiter,
+      registrationGate: flakyBindGate,
+      tokenCrypto: h.tokenCrypto,
+      clock: h.clock,
+      ids: h.ids,
+      logger: h.logger,
+    });
+
+    const firstRes = await registerWithBindFail({
+      name: 'Created User',
+      email: 'created-user@billo.test',
+      password: 'valid-password-123',
+      inviteToken: oneUse,
+      clientIp: '1.1.1.2',
+      headers: new Headers(),
+    });
+
+    // Account succeeded, so registerUser MUST succeed and keep the reservation slot intact
+    expect(firstRes.ok).toBe(true);
+    expect(releaseCalled).toBe(false);
+    expect(h.logs.some((l) => l.action === 'AUTH_REGISTER_BIND_RESERVATION' && l.outcome === 'error')).toBe(
+      true,
+    );
+
+    // Second stranger MUST still be blocked while the retained reservation TTL is active
+    const secondRes = await registerWithBindFail({
+      name: 'Second Stranger',
+      email: 'stranger2@billo.test',
+      password: 'valid-password-123',
+      inviteToken: oneUse,
+      clientIp: '1.1.1.3',
+      headers: new Headers(),
+    });
+    expect(secondRes).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+
+    // After 16 minutes TTL expiry, slot is cleanly reconciled for replacement registration
+    h.clock.advanceMs(16 * 60 * 1000);
+    const replacementRes = await h.registerUser({
+      name: 'Replacement Friend',
+      email: 'replacement@billo.test',
+      password: 'valid-password-123',
+      inviteToken: oneUse,
+      clientIp: '1.1.1.4',
+      headers: new Headers(),
+    });
+    expect(replacementRes.ok).toBe(true);
+  });
 });

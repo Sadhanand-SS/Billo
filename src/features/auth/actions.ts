@@ -4,6 +4,7 @@ import { headers } from 'next/headers';
 import type { ZodError } from 'zod';
 import { type ActionResult, fail } from '@/application/errors';
 import { authUseCases } from '@/composition/auth';
+import { extractClientIp } from '@/domain/auth/client-ip';
 import {
   consumeResetSchema,
   issueResetLinkSchema,
@@ -20,17 +21,6 @@ function zodFieldErrors(error: ZodError): Record<string, string> {
     }
   }
   return fields;
-}
-
-function extractClientIp(hdrs: Headers): string {
-  const forwarded = hdrs.get('x-forwarded-for');
-  if (forwarded) {
-    const first = forwarded.split(',')[0]?.trim();
-    if (first) {
-      return first;
-    }
-  }
-  return hdrs.get('x-real-ip')?.trim() || '127.0.0.1';
 }
 
 export async function signUpAction(

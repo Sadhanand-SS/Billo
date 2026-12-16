@@ -49,9 +49,9 @@ export class BetterAuthAdapter implements AuthProviderPort {
           return { ok: false, reason: 'RATE_LIMITED', message };
         }
         if (
-          error.statusCode === 422 ||
           message.toLowerCase().includes('already exists') ||
-          message.toLowerCase().includes('unique')
+          message.toLowerCase().includes('unique') ||
+          message.toLowerCase().includes('duplicate')
         ) {
           return { ok: false, reason: 'EMAIL_EXISTS', message };
         }

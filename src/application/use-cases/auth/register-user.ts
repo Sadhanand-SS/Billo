@@ -139,21 +139,9 @@ export function createRegisterUserUseCase(deps: RegisterUserDeps) {
         );
       }
 
+      let outcome: ActionResult<RegisterUserOutput>;
       try {
-        const outcome = await executeSignUp();
-        if (!outcome.ok) {
-          await deps.registrationGate.releaseInviteSlot(
-            reservation.invitationId,
-            reservation.reservationId,
-          );
-          return outcome;
-        }
-        await deps.registrationGate.bindInviteSlotToUser(
-          reservation.invitationId,
-          reservation.reservationId,
-          outcome.data.userId,
-        );
-        return outcome;
+        outcome = await executeSignUp();
       } catch (err) {
         await deps.registrationGate.releaseInviteSlot(
           reservation.invitationId,
@@ -161,6 +149,33 @@ export function createRegisterUserUseCase(deps: RegisterUserDeps) {
         );
         throw err;
       }
+
+      if (!outcome.ok) {
+        await deps.registrationGate.releaseInviteSlot(
+          reservation.invitationId,
+          reservation.reservationId,
+        );
+        return outcome;
+      }
+
+      try {
+        await deps.registrationGate.bindInviteSlotToUser(
+          reservation.invitationId,
+          reservation.reservationId,
+          outcome.data.userId,
+        );
+      } catch (err) {
+        // Account and session already exist; retain the pending reservation row until TTL or exhaustion.
+        deps.logger.error({
+          requestId,
+          userId: outcome.data.userId,
+          action: 'AUTH_REGISTER_BIND_RESERVATION',
+          outcome: 'error',
+          errorCode: err instanceof Error ? err.name : 'BIND_FAILED',
+        });
+      }
+
+      return outcome;
     }
 
     // First-account bootstrap: serialize concurrent callers under a PostgreSQL transaction advisory lock

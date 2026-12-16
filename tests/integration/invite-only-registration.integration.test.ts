@@ -3,10 +3,16 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { PrismaClient } from '@prisma/client';
 import { afterAll, describe, expect, it } from 'vitest';
-import type { AuthProviderPort } from '@/application/ports/auth';
+import type { AuthProviderPort, RegistrationGatePort } from '@/application/ports/auth';
 import { createRegisterUserUseCase } from '@/application/use-cases/auth/register-user';
 import { createSignInUserUseCase } from '@/application/use-cases/auth/sign-in-user';
-import { handleAuthGet, handleAuthPost, isConfiguredOwner } from '@/composition/auth';
+import {
+  getSignUpPageGate,
+  handleAuthGet,
+  handleAuthPost,
+  isConfiguredOwner,
+} from '@/composition/auth';
+import { inviteReservationRange } from '@/infrastructure/auth/registration-gate';
 import { createIssuePasswordResetLinkUseCase } from '@/application/use-cases/auth/issue-password-reset-link';
 import { createBetterAuth } from '@/infrastructure/auth/better-auth';
 import {
@@ -46,7 +52,7 @@ function wrapAuthProvider(
 
 function buildUseCasesForClient(
   db: PrismaClient,
-  options?: { bootstrapLockTimeoutMs?: number },
+  options?: { bootstrapLockTimeoutMs?: number; bootstrapLockWaitMs?: number },
 ) {
   const tokenCrypto = new NodeTokenCrypto();
   const rateLimiter = new PostgresRateLimiter(db);
@@ -676,7 +682,9 @@ describe('DR-010 Invite-only registration, RC-14 auth endpoint closure, and conc
       throw new Error('Expected disposable TEST_DATABASE_URL');
     }
 
-    const withIsolatedDb = async (fn: (db: PrismaClient) => Promise<void>) => {
+    const withIsolatedDb = async (
+      fn: (db: PrismaClient, tempUrl: string) => Promise<void>,
+    ) => {
       const dbName = `billo_boot_${crypto.randomBytes(5).toString('hex')}`;
       const parsed = new URL(baseUrl);
       parsed.pathname = `/${dbName}`;
@@ -693,7 +701,7 @@ describe('DR-010 Invite-only registration, RC-14 auth endpoint closure, and conc
             stdio: 'pipe',
           },
         );
-        await fn(tempPrisma);
+        await fn(tempPrisma, tempUrl);
       } finally {
         await tempPrisma.$disconnect();
         await prisma.$executeRawUnsafe(
@@ -854,5 +862,189 @@ describe('DR-010 Invite-only registration, RC-14 auth endpoint closure, and conc
       expect(lateArrival).toMatchObject({ ok: false, code: 'FORBIDDEN' });
       expect(await db.user.count()).toBe(1);
     });
-  }, 120_000);
+
+    // 5. Deliberately small connection pool (connection_limit=2) with 4 concurrent bootstrap callers -> no P2024 starvation, strictly 1 user
+    await withIsolatedDb(async (_db, tempUrl) => {
+      const limitedUrl = new URL(tempUrl);
+      limitedUrl.searchParams.set('connection_limit', '2');
+      limitedUrl.searchParams.set('pool_timeout', '3');
+      const limitedDb = new PrismaClient({
+        datasources: { db: { url: limitedUrl.toString() } },
+      });
+      try {
+        const limited = buildUseCasesForClient(limitedDb);
+        const results = await Promise.all(
+          [1, 2, 3, 4].map((idx) =>
+            limited.registerUser({
+              name: `PoolRacer ${idx}`,
+              email: `pool-racer-${idx}@billo.test`,
+              password: 'pool-racer-password-123',
+              clientIp: `198.51.100.${40 + idx}`,
+              headers: new Headers(),
+            }),
+          ),
+        );
+        expect(results.filter((r) => r.ok)).toHaveLength(1);
+        expect(results.filter((r) => !r.ok).every((r) => !r.ok && r.code === 'FORBIDDEN')).toBe(
+          true,
+        );
+        expect(await limitedDb.user.count()).toBe(1);
+      } finally {
+        await limitedDb.$disconnect();
+      }
+    });
+
+    // 6. Wait-budget exhaustion while bootstrap lock is held still refuses 2nd uninvited caller cleanly
+    await withIsolatedDb(async (db) => {
+      const holder = buildUseCasesForClient(db);
+      const waiter = buildUseCasesForClient(db, { bootstrapLockWaitMs: 250 });
+
+      let signalLocked!: () => void;
+      let releaseLocked!: () => void;
+      const lockedReady = new Promise<void>((r) => {
+        signalLocked = r;
+      });
+      const lockPromise = holder.registrationGate.withBootstrapLock(async () => {
+        signalLocked();
+        await new Promise<void>((r) => {
+          releaseLocked = r;
+        });
+        return 'done';
+      });
+
+      await lockedReady;
+      const starvedWaiter = await waiter.registerUser({
+        name: 'WaitBudgetExpired',
+        email: 'wait-expired@billo.test',
+        password: 'wait-expired-password-123',
+        clientIp: '198.51.100.55',
+        headers: new Headers(),
+      });
+      expect(starvedWaiter).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+      releaseLocked();
+      expect(await lockPromise).toBe('done');
+    });
+  }, 150_000);
+
+  it('retains invitation reservation if bindInviteSlotToUser fails after signup, and rate-limits /sign-up?next=/invite/<token>', async () => {
+    const { groupId, owner } = await seedGroupWithMembers(['BindOwner']);
+    const tokenCrypto = new NodeTokenCrypto();
+    const rateLimiter = new PostgresRateLimiter(prisma);
+    const gate = new PostgresRegistrationGate(prisma);
+    const authProvider = new BetterAuthAdapter(createBetterAuth(prisma));
+    const ids = new UuidGenerator();
+    const now = new Date();
+
+    // 1. Reservation binding failure retains slot & succeeds signup; acceptance on maxUses=1 reconciles & wipes reservations
+    const bindRaw = tokenCrypto.generateOpaqueToken();
+    const bindHash = tokenCrypto.sha256Hex(bindRaw);
+    const invCreated = await testRepos.invitations.createInvitation({
+      groupId,
+      actorUserId: owner.id,
+      tokenHash: bindHash,
+      expiresAt: new Date(now.getTime() + 86_400_000),
+      maxUses: 1,
+      inviteeEmail: null,
+      requestId: uuid(),
+      now,
+    });
+    expect(invCreated.ok).toBe(true);
+    if (!invCreated.ok) return;
+
+    const failingBindGate: RegistrationGatePort = {
+      isValidInviteTokenHash: (h, n) => gate.isValidInviteTokenHash(h, n),
+      reserveInviteSlot: (h, r, n) => gate.reserveInviteSlot(h, r, n),
+      releaseInviteSlot: (i, r) => gate.releaseInviteSlot(i, r),
+      bindInviteSlotToUser: async () => {
+        throw new Error('simulated DB error during bindInviteSlotToUser');
+      },
+      hasAnyUser: () => gate.hasAnyUser(),
+      withBootstrapLock: (fn) => gate.withBootstrapLock(fn),
+    };
+
+    const bindFailReg = createRegisterUserUseCase({
+      authProvider,
+      rateLimiter,
+      registrationGate: failingBindGate,
+      tokenCrypto,
+      clock: { now: () => now },
+      ids,
+      logger: silentLogger,
+    });
+
+    const firstSignup = await bindFailReg({
+      name: 'Retained Friend',
+      email: `retained-${uuid()}@billo.test`,
+      password: 'valid-password-123',
+      inviteToken: bindRaw,
+      clientIp: '203.0.113.201',
+      headers: new Headers(),
+    });
+    expect(firstSignup.ok).toBe(true);
+    if (!firstSignup.ok) return;
+
+    const { prefix, upperBound } = inviteReservationRange(invCreated.data.id);
+    const activeReservations = await prisma.billoRateLimit.count({
+      where: { key: { gte: prefix, lt: upperBound } },
+    });
+    expect(activeReservations).toBe(1);
+
+    // 2nd registrant is still blocked by the retained reservation
+    const blockedSecond = await bindFailReg({
+      name: 'Blocked Stranger',
+      email: `blocked-${uuid()}@billo.test`,
+      password: 'valid-password-123',
+      inviteToken: bindRaw,
+      clientIp: '203.0.113.202',
+      headers: new Headers(),
+    });
+    expect(blockedSecond).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+
+    // Once user accepts, maxUses=1 exhausts and reconciles/deletes the unbound reservation
+    const accepted = await testRepos.invitations.acceptInvitation({
+      tokenHash: bindHash,
+      actorUserId: firstSignup.data.userId,
+      requestId: uuid(),
+      now,
+    });
+    expect(accepted.ok).toBe(true);
+    const leftoverAfterAccept = await prisma.billoRateLimit.count({
+      where: { key: { gte: prefix, lt: upperBound } },
+    });
+    expect(leftoverAfterAccept).toBe(0);
+
+    // 2. Rate limiting on getSignUpPageGate (/sign-up?next=/invite/<token>) shares INVITATION_LOOKUP_RATE_LIMIT (30 / 10m) without leaking validity
+    const gateRaw = tokenCrypto.generateOpaqueToken();
+    await testRepos.invitations.createInvitation({
+      groupId,
+      actorUserId: owner.id,
+      tokenHash: tokenCrypto.sha256Hex(gateRaw),
+      expiresAt: new Date(now.getTime() + 86_400_000),
+      maxUses: 2,
+      inviteeEmail: null,
+      requestId: uuid(),
+      now,
+    });
+    const probeIp = `203.0.113.250`;
+    for (let i = 0; i < 30; i++) {
+      const check = await getSignUpPageGate(`/invite/invalid-guess-token-${i.toString().padStart(10, '0')}`, probeIp);
+      expect(check.mode).toBe('INVITE_REQUIRED');
+      expect(check.rateLimited).toBeUndefined();
+    }
+
+    // 31st check even with a REAL valid invite token is throttled without leaking validity
+    const throttledValid = await getSignUpPageGate(`/invite/${gateRaw}`, probeIp);
+    expect(throttledValid).toEqual({
+      mode: 'INVITE_REQUIRED',
+      inviteToken: null,
+      rateLimited: true,
+    });
+
+    // Without an invite token in ?next, getSignUpPageGate does not trip the invite lookup rate limit
+    const plainSignUp = await getSignUpPageGate('/dashboard', probeIp);
+    expect(plainSignUp).toEqual({
+      mode: 'INVITE_REQUIRED',
+      inviteToken: null,
+    });
+  });
 });

@@ -1,18 +1,10 @@
 import { headers } from 'next/headers';
 import { getServerSession } from '@/composition/auth';
 import { invitationUseCases } from '@/composition/groups';
+import { extractClientIp } from '@/domain/auth/client-ip';
 import { InvitationLandingCard } from '@/features/groups/ui/InvitationLandingCard';
 
 export const dynamic = 'force-dynamic';
-
-function extractClientIp(hdrs: Headers): string {
-  const forwarded = hdrs.get('x-forwarded-for');
-  if (forwarded) {
-    const first = forwarded.split(',')[0]?.trim();
-    if (first) return first;
-  }
-  return hdrs.get('x-real-ip')?.trim() || '127.0.0.1';
-}
 
 export default async function InviteLandingPage({
   params,

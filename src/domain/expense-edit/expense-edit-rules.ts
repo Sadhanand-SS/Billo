@@ -156,16 +156,20 @@ export function partitionArchivedSettlementsByContext<T extends LedgerSettlement
 
 /**
  * Conservative batch-isolated restoration rule:
- * Only unmodified, non-deleted expenses that share an archived settlement's `archiveBatchId`
- * (`cohortExpenses`) can justify restoring that settlement. Unrelated post-archive expenses
- * (e.g. E3) are excluded. Post-archive live settlements (`liveSettlements`) reduce remaining
- * debt in their own direction (clamped by `maxSettlementAllowedPaise`) so reverse-direction
- * settlements on unrelated expenses cannot cancel `S2` or manufacture fake capacity.
+ * 1) Only unmodified, non-deleted expenses sharing an archived settlement's `archiveBatchId`
+ *    (`cohortExpenses`) can justify restoring that settlement, excluding unrelated post-archive
+ *    expenses (`E3`). Within each batch, `liveSettlements` reduce remaining debt clamped in their
+ *    own direction (`maxSettlementAllowedPaise`) so reverse settlements (`S3`) cannot cancel `S2`.
+ * 2) In addition, the combined post-restore group ledger (`allGroupExpenses` minus `liveSettlements`)
+ *    must STILL have sufficient debt in `fromUserId -> toUserId` (`Math.min(batchCap, liveCap)`),
+ *    preventing simplified multi-party settlements (e.g. `Bharat -> Chitra`) from leaving stale
+ *    pairwise debt in `B1` that would flip or overpay member balances on restore.
  */
 export function partitionArchivedSettlementsByArchiveBatch<
   T extends BatchArchivedSettlementInput,
 >(params: {
   cohortExpenses: readonly BatchArchivedExpenseInput[];
+  allGroupExpenses: readonly LedgerExpenseInput[];
   liveSettlements: readonly LedgerSettlementInput[];
   archivedSettlements: readonly T[];
 }): ArchivedSettlementPartition<T> {
@@ -200,6 +204,10 @@ export function partitionArchivedSettlementsByArchiveBatch<
     runningNetsByBatch.set(s.archiveBatchId, batchNets);
   }
 
+  const liveGroupNets = new Map(
+    computeNetBalances(params.allGroupExpenses, params.liveSettlements),
+  );
+
   const restorable: T[] = [];
   const orphaned: T[] = [];
 
@@ -214,14 +222,22 @@ export function partitionArchivedSettlementsByArchiveBatch<
       continue;
     }
 
-    const payerNet = batchNets.get(s.fromUserId) ?? toPaise(0);
-    const payeeNet = batchNets.get(s.toUserId) ?? toPaise(0);
-    const maxAllowed = maxSettlementAllowedPaise(payerNet, payeeNet);
+    const batchPayerNet = batchNets.get(s.fromUserId) ?? toPaise(0);
+    const batchPayeeNet = batchNets.get(s.toUserId) ?? toPaise(0);
+    const batchCap = maxSettlementAllowedPaise(batchPayerNet, batchPayeeNet);
 
-    if (s.amountPaise > 0 && maxAllowed >= s.amountPaise) {
+    const livePayerNet = liveGroupNets.get(s.fromUserId) ?? toPaise(0);
+    const livePayeeNet = liveGroupNets.get(s.toUserId) ?? toPaise(0);
+    const liveCap = maxSettlementAllowedPaise(livePayerNet, livePayeeNet);
+
+    const effectiveCap = Math.min(batchCap, liveCap);
+
+    if (s.amountPaise > 0 && effectiveCap >= s.amountPaise) {
       restorable.push(s);
-      batchNets.set(s.fromUserId, toPaise(payerNet + s.amountPaise));
-      batchNets.set(s.toUserId, toPaise(payeeNet - s.amountPaise));
+      batchNets.set(s.fromUserId, toPaise(batchPayerNet + s.amountPaise));
+      batchNets.set(s.toUserId, toPaise(batchPayeeNet - s.amountPaise));
+      liveGroupNets.set(s.fromUserId, toPaise(livePayerNet + s.amountPaise));
+      liveGroupNets.set(s.toUserId, toPaise(livePayeeNet - s.amountPaise));
     } else {
       orphaned.push(s);
     }

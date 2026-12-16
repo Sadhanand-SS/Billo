@@ -884,7 +884,7 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
       groupId: input.groupId,
       requestId: input.requestId,
       work: async (tx) => {
-        const [expenses, settlements, liveSettlements, members] = await Promise.all([
+        const [expenses, settlements, liveExpenses, liveSettlements, members] = await Promise.all([
           tx.expense.findMany({
             where: { groupId: input.groupId, deletedAt: null, archivedAt: { not: null } },
             select: {
@@ -907,6 +907,16 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
               archiveBatchId: true,
             },
             orderBy: [{ settledOn: 'asc' }, { createdAt: 'asc' }],
+          }),
+          tx.expense.findMany({
+            where: { groupId: input.groupId, ...LIVE_EXPENSE_WHERE },
+            select: {
+              id: true,
+              payerUserId: true,
+              amountPaise: true,
+              archiveBatchId: true,
+              splits: { select: { userId: true, sharePaise: true } },
+            },
           }),
           tx.settlement.findMany({
             where: { groupId: input.groupId, ...LIVE_SETTLEMENT_WHERE },
@@ -933,36 +943,21 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
           };
         }
 
-        // Load only unmodified live expenses sharing an archived settlement's originating batchId;
-        // unrelated post-archive expenses (e.g. E3) carry null or another batchId and are excluded.
-        const settlementBatchIds = Array.from(
-          new Set(
-            settlements
-              .map((s) => s.archiveBatchId)
-              .filter((id): id is string => typeof id === 'string'),
-          ),
+        // Only unmodified live expenses sharing an archived settlement's originating batchId join
+        // `cohortExpenses` (excluding unrelated post-archive E3), while `allGroupExpenses` enforces
+        // live-ledger safety against 3-party simplified settlements (e.g. Bharat -> Chitra).
+        const settlementBatchSet = new Set(
+          settlements
+            .map((s) => s.archiveBatchId)
+            .filter((id): id is string => typeof id === 'string'),
         );
-        const liveBatchExpenses =
-          settlementBatchIds.length > 0
-            ? await tx.expense.findMany({
-                where: {
-                  groupId: input.groupId,
-                  deletedAt: null,
-                  archivedAt: null,
-                  archiveBatchId: { in: settlementBatchIds },
-                },
-                select: {
-                  id: true,
-                  payerUserId: true,
-                  amountPaise: true,
-                  archiveBatchId: true,
-                  splits: { select: { userId: true, sharePaise: true } },
-                },
-              })
-            : [];
+        const liveBatchExpenses = liveExpenses.filter(
+          (e) => e.archiveBatchId !== null && settlementBatchSet.has(e.archiveBatchId),
+        );
 
         const { restorable, orphaned } = partitionArchivedSettlementsByArchiveBatch({
           cohortExpenses: [...expenses, ...liveBatchExpenses],
+          allGroupExpenses: [...expenses, ...liveExpenses],
           liveSettlements,
           archivedSettlements: settlements,
         });
@@ -1154,6 +1149,7 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
 
         const archivedCheck = partitionArchivedSettlementsByArchiveBatch({
           cohortExpenses: archivedExpenses,
+          allGroupExpenses: archivedExpenses,
           liveSettlements: [],
           archivedSettlements,
         });

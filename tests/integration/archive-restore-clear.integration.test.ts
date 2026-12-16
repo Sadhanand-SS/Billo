@@ -1306,4 +1306,397 @@ describe('Batch 3 PostgreSQL Archive, Restore, Clear & Guard compliance (§6.9, 
       ).rejects.toThrow(/settlement_archive_batch_check/);
     }
   });
+
+  it('handles repeated archive/restore cycles with fresh batch IDs, 3-party simplified settlements, and concurrent batch races', async () => {
+    // 1. Repeated archive -> individual restore -> re-archive (with S2) -> Restore All cycle + fresh batch IDs
+    {
+      const { groupId, owner, members } = await seedGroupWithMembers(['Asha', 'Bharat']);
+      const bharat = members[1]!;
+
+      const e1 = await testRepos.expenses.createExpense({
+        groupId,
+        actorUserId: owner.id,
+        payerUserId: owner.id,
+        amountPaise: 100_000,
+        expenseDate: '2026-12-15',
+        category: 'FOOD_AND_DRINKS',
+        description: 'Cycle E1',
+        splitMethod: 'EQUAL',
+        splits: buildEqualSplits(100_000, [owner.id, bharat.id]),
+        requestId: uuid(),
+      });
+      if (!e1.ok) throw new Error('e1');
+      const s1 = await testRepos.settlements.createSettlement({
+        groupId,
+        actorUserId: bharat.id,
+        fromUserId: bharat.id,
+        toUserId: owner.id,
+        amountPaise: 50_000,
+        settledOn: '2026-12-15',
+        note: 'S1 batch 1',
+        idempotencyKey: uuid(),
+        confirmDuplicate: false,
+        now: NOW,
+        requestId: uuid(),
+      });
+      if (!s1.ok) throw new Error('s1');
+
+      await testRepos.expenses.archiveAllExpenses({
+        groupId,
+        actorUserId: owner.id,
+        now: NOW,
+        requestId: uuid(),
+      });
+      const b1Expense = await prisma.expense.findUnique({ where: { id: e1.data.id } });
+      const b1Settlement = await prisma.settlement.findUnique({ where: { id: s1.data.id } });
+      expect(b1Expense?.archiveBatchId).not.toBeNull();
+      expect(b1Expense?.archiveBatchId).toBe(b1Settlement?.archiveBatchId);
+      const batch1Id = b1Expense!.archiveBatchId!;
+
+      // Individual restore preserves originating B1 batch ID while unarchived
+      await testRepos.expenses.unarchiveExpense({
+        groupId,
+        expenseId: e1.data.id,
+        actorUserId: owner.id,
+        requestId: uuid(),
+      });
+      expect(
+        (await prisma.expense.findUnique({ where: { id: e1.data.id } }))?.archiveBatchId,
+      ).toBe(batch1Id);
+
+      // Re-record S2 settling E1, then run a fresh archiveAllExpenses (mints distinct batch2Id)
+      const s2 = await testRepos.settlements.createSettlement({
+        groupId,
+        actorUserId: bharat.id,
+        fromUserId: bharat.id,
+        toUserId: owner.id,
+        amountPaise: 50_000,
+        settledOn: '2026-12-15',
+        note: 'S2 batch 2',
+        idempotencyKey: uuid(),
+        confirmDuplicate: true,
+        now: NOW,
+        requestId: uuid(),
+      });
+      if (!s2.ok) throw new Error('s2');
+
+      await testRepos.expenses.archiveAllExpenses({
+        groupId,
+        actorUserId: owner.id,
+        now: NOW,
+        requestId: uuid(),
+      });
+      const b2Expense = await prisma.expense.findUnique({ where: { id: e1.data.id } });
+      const b2Settlement = await prisma.settlement.findUnique({ where: { id: s2.data.id } });
+      const staleS1 = await prisma.settlement.findUnique({ where: { id: s1.data.id } });
+      expect(b2Expense?.archiveBatchId).not.toBeNull();
+      expect(b2Expense?.archiveBatchId).not.toBe(batch1Id);
+      expect(b2Settlement?.archiveBatchId).toBe(b2Expense?.archiveBatchId);
+      expect(staleS1?.archiveBatchId).toBe(batch1Id);
+
+      // Restore All must void stale B1 settlement S1 and restore B2 (E1 + S2) cleanly
+      const cycleRestore = await testRepos.expenses.unarchiveAllExpenses({
+        groupId,
+        actorUserId: owner.id,
+        now: NOW,
+        requestId: uuid(),
+      });
+      expect(cycleRestore).toEqual({
+        ok: true,
+        data: {
+          restoredCount: 1,
+          restoredSettlementCount: 1,
+          voidedOrphanedSettlementCount: 1,
+        },
+      });
+      expect(await netsOf(groupId, owner.id)).toEqual({ [owner.id]: 0, [bharat.id]: 0 });
+
+      const e1Final = await prisma.expense.findUnique({ where: { id: e1.data.id } });
+      const s1Final = await prisma.settlement.findUnique({ where: { id: s1.data.id } });
+      const s2Final = await prisma.settlement.findUnique({ where: { id: s2.data.id } });
+      expect(e1Final?.archiveBatchId).toBeNull();
+      expect(s1Final?.voidedAt).not.toBeNull();
+      expect(s1Final?.archiveBatchId).toBeNull();
+      expect(s2Final?.voidedAt).toBeNull();
+      expect(s2Final?.archiveBatchId).toBeNull();
+
+      // Archiving again mints yet another fresh batch ID distinct from both prior batches
+      await testRepos.expenses.archiveAllExpenses({
+        groupId,
+        actorUserId: owner.id,
+        now: NOW,
+        requestId: uuid(),
+      });
+      const b3Expense = await prisma.expense.findUnique({ where: { id: e1.data.id } });
+      expect(b3Expense?.archiveBatchId).not.toBeNull();
+      expect(b3Expense?.archiveBatchId).not.toBe(batch1Id);
+      expect(b3Expense?.archiveBatchId).not.toBe(b2Expense?.archiveBatchId);
+    }
+
+    // 2. 3-party simplified settlement: S_bc (Bharat -> Chitra) settles live group to 0/0/0; Restore All voids S1 (Bharat -> Asha)
+    {
+      const { groupId, owner, members } = await seedGroupWithMembers(['Asha', 'Bharat', 'Chitra']);
+      const bharat = members[1]!;
+      const chitra = members[2]!;
+
+      const e1 = await testRepos.expenses.createExpense({
+        groupId,
+        actorUserId: owner.id,
+        payerUserId: owner.id,
+        amountPaise: 100_000,
+        expenseDate: '2026-12-15',
+        category: 'FOOD_AND_DRINKS',
+        description: 'E1 Asha/Bharat',
+        splitMethod: 'EQUAL',
+        splits: buildEqualSplits(100_000, [owner.id, bharat.id]),
+        requestId: uuid(),
+      });
+      if (!e1.ok) throw new Error('e1');
+      const s1 = await testRepos.settlements.createSettlement({
+        groupId,
+        actorUserId: bharat.id,
+        fromUserId: bharat.id,
+        toUserId: owner.id,
+        amountPaise: 50_000,
+        settledOn: '2026-12-15',
+        note: 'S1 Bharat -> Asha',
+        idempotencyKey: uuid(),
+        confirmDuplicate: false,
+        now: NOW,
+        requestId: uuid(),
+      });
+      if (!s1.ok) throw new Error('s1');
+
+      await testRepos.expenses.archiveAllExpenses({
+        groupId,
+        actorUserId: owner.id,
+        now: NOW,
+        requestId: uuid(),
+      });
+      await testRepos.expenses.unarchiveExpense({
+        groupId,
+        expenseId: e1.data.id,
+        actorUserId: owner.id,
+        requestId: uuid(),
+      });
+
+      // Chitra pays ₹1,000 shared with Asha -> simplified debt is now Bharat -> Chitra ₹500
+      await testRepos.expenses.createExpense({
+        groupId,
+        actorUserId: chitra.id,
+        payerUserId: chitra.id,
+        amountPaise: 100_000,
+        expenseDate: '2026-12-15',
+        category: 'OTHER',
+        description: 'E_c Chitra/Asha',
+        splitMethod: 'EQUAL',
+        splits: buildEqualSplits(100_000, [owner.id, chitra.id]),
+        requestId: uuid(),
+      });
+      const sBc = await testRepos.settlements.createSettlement({
+        groupId,
+        actorUserId: bharat.id,
+        fromUserId: bharat.id,
+        toUserId: chitra.id,
+        amountPaise: 50_000,
+        settledOn: '2026-12-15',
+        note: 'Simplified Bharat -> Chitra',
+        idempotencyKey: uuid(),
+        confirmDuplicate: false,
+        now: NOW,
+        requestId: uuid(),
+      });
+      expect(sBc.ok).toBe(true);
+      expect(await netsOf(groupId, owner.id)).toEqual({
+        [owner.id]: 0,
+        [bharat.id]: 0,
+        [chitra.id]: 0,
+      });
+
+      const res = await testRepos.expenses.unarchiveAllExpenses({
+        groupId,
+        actorUserId: owner.id,
+        now: NOW,
+        requestId: uuid(),
+      });
+      expect(res).toEqual({
+        ok: true,
+        data: {
+          restoredCount: 0,
+          restoredSettlementCount: 0,
+          voidedOrphanedSettlementCount: 1,
+        },
+      });
+      expect(await netsOf(groupId, owner.id)).toEqual({
+        [owner.id]: 0,
+        [bharat.id]: 0,
+        [chitra.id]: 0,
+      });
+    }
+
+    // 3. Concurrent race: createSettlement(S2) vs unarchiveAllExpenses() serialized by group FOR UPDATE lock
+    {
+      const { groupId, owner, members } = await seedGroupWithMembers(['Asha', 'Bharat']);
+      const bharat = members[1]!;
+
+      const e1 = await testRepos.expenses.createExpense({
+        groupId,
+        actorUserId: owner.id,
+        payerUserId: owner.id,
+        amountPaise: 100_000,
+        expenseDate: '2026-12-15',
+        category: 'FOOD_AND_DRINKS',
+        description: 'Race E1',
+        splitMethod: 'EQUAL',
+        splits: buildEqualSplits(100_000, [owner.id, bharat.id]),
+        requestId: uuid(),
+      });
+      if (!e1.ok) throw new Error('e1');
+      const s1 = await testRepos.settlements.createSettlement({
+        groupId,
+        actorUserId: bharat.id,
+        fromUserId: bharat.id,
+        toUserId: owner.id,
+        amountPaise: 50_000,
+        settledOn: '2026-12-15',
+        note: 'S1',
+        idempotencyKey: uuid(),
+        confirmDuplicate: false,
+        now: NOW,
+        requestId: uuid(),
+      });
+      if (!s1.ok) throw new Error('s1');
+
+      await testRepos.expenses.archiveAllExpenses({
+        groupId,
+        actorUserId: owner.id,
+        now: NOW,
+        requestId: uuid(),
+      });
+      await testRepos.expenses.unarchiveExpense({
+        groupId,
+        expenseId: e1.data.id,
+        actorUserId: owner.id,
+        requestId: uuid(),
+      });
+
+      const [rSettle, rRestore] = await Promise.all([
+        testRepos.settlements.createSettlement({
+          groupId,
+          actorUserId: bharat.id,
+          fromUserId: bharat.id,
+          toUserId: owner.id,
+          amountPaise: 50_000,
+          settledOn: '2026-12-15',
+          note: 'Concurrent S2',
+          idempotencyKey: uuid(),
+          confirmDuplicate: true,
+          now: NOW,
+          requestId: uuid(),
+        }),
+        testRepos.expenses.unarchiveAllExpenses({
+          groupId,
+          actorUserId: owner.id,
+          now: NOW,
+          requestId: uuid(),
+        }),
+      ]);
+
+      // Either S2 commits first (then Restore All voids S1) OR Restore All restores S1 first (then S2 fails exceed check)
+      expect(rRestore.ok).toBe(true);
+      if (rSettle.ok) {
+        if (rRestore.ok) {
+          expect(rRestore.data.voidedOrphanedSettlementCount).toBe(1);
+          expect(rRestore.data.restoredSettlementCount).toBe(0);
+        }
+      } else {
+        expect(rSettle.code).toBe('SETTLEMENT_EXCEEDS_BALANCE');
+        if (rRestore.ok) {
+          expect(rRestore.data.restoredSettlementCount).toBe(1);
+          expect(rRestore.data.voidedOrphanedSettlementCount).toBe(0);
+        }
+      }
+      expect(await netsOf(groupId, owner.id)).toEqual({ [owner.id]: 0, [bharat.id]: 0 });
+
+      const activeSettlementsCount = await prisma.settlement.count({
+        where: { groupId, voidedAt: null, archivedAt: null },
+      });
+      expect(activeSettlementsCount).toBe(1);
+    }
+
+    // 4. Concurrent race: deleteExpense(E1) vs unarchiveAllExpenses() serialized safely via group lock
+    {
+      const { groupId, owner, members } = await seedGroupWithMembers(['Asha', 'Bharat']);
+      const bharat = members[1]!;
+
+      const e1 = await testRepos.expenses.createExpense({
+        groupId,
+        actorUserId: owner.id,
+        payerUserId: owner.id,
+        amountPaise: 100_000,
+        expenseDate: '2026-12-15',
+        category: 'OTHER',
+        description: 'Race delete vs restore',
+        splitMethod: 'EQUAL',
+        splits: buildEqualSplits(100_000, [owner.id, bharat.id]),
+        requestId: uuid(),
+      });
+      if (!e1.ok) throw new Error('e1');
+      const s1 = await testRepos.settlements.createSettlement({
+        groupId,
+        actorUserId: bharat.id,
+        fromUserId: bharat.id,
+        toUserId: owner.id,
+        amountPaise: 50_000,
+        settledOn: '2026-12-15',
+        note: 'S1',
+        idempotencyKey: uuid(),
+        confirmDuplicate: false,
+        now: NOW,
+        requestId: uuid(),
+      });
+      if (!s1.ok) throw new Error('s1');
+      await testRepos.expenses.archiveAllExpenses({
+        groupId,
+        actorUserId: owner.id,
+        now: NOW,
+        requestId: uuid(),
+      });
+      await testRepos.expenses.unarchiveExpense({
+        groupId,
+        expenseId: e1.data.id,
+        actorUserId: owner.id,
+        requestId: uuid(),
+      });
+
+      const [rDelete, rRestore] = await Promise.all([
+        testRepos.expenses.deleteExpense({
+          groupId,
+          expenseId: e1.data.id,
+          expectedVersion: 3,
+          actorUserId: owner.id,
+          now: NOW,
+          requestId: uuid(),
+        }),
+        testRepos.expenses.unarchiveAllExpenses({
+          groupId,
+          actorUserId: owner.id,
+          now: NOW,
+          requestId: uuid(),
+        }),
+      ]);
+
+      expect(rDelete.ok).toBe(true);
+      expect(rRestore.ok).toBe(true);
+      const e1After = await prisma.expense.findUnique({ where: { id: e1.data.id } });
+      expect(e1After?.deletedAt).not.toBeNull();
+      expect(e1After?.archiveBatchId).toBeNull();
+      const s1After = await prisma.settlement.findUnique({ where: { id: s1.data.id } });
+      expect(s1After?.archivedAt).toBeNull();
+      expect(s1After?.archiveBatchId).toBeNull();
+      // Sum of nets invariant always equals zero
+      const nets = await netsOf(groupId, owner.id);
+      expect((nets[owner.id] ?? 0) + (nets[bharat.id] ?? 0)).toBe(0);
+    }
+  });
 });

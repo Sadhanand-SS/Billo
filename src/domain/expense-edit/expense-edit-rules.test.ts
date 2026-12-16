@@ -386,6 +386,7 @@ describe('expense edit & delete domain rules (§7.4 X1-X6, INV-11, OD-2a)', () =
     expect(
       partitionArchivedSettlementsByArchiveBatch({
         cohortExpenses: [{ ...e1Baseline, archiveBatchId: 'batch-2' }],
+        allGroupExpenses: [e1Baseline],
         liveSettlements: [],
         archivedSettlements: [s1, sNull],
       }),
@@ -400,6 +401,7 @@ describe('expense edit & delete domain rules (§7.4 X1-X6, INV-11, OD-2a)', () =
     expect(
       partitionArchivedSettlementsByArchiveBatch({
         cohortExpenses: [{ ...e1Baseline, archiveBatchId: 'batch-1' }],
+        allGroupExpenses: [e1Baseline, e1Baseline],
         liveSettlements: [s1Settlement, sReverse],
         archivedSettlements: [s1],
       }),
@@ -409,9 +411,67 @@ describe('expense edit & delete domain rules (§7.4 X1-X6, INV-11, OD-2a)', () =
     expect(
       partitionArchivedSettlementsByArchiveBatch({
         cohortExpenses: [{ ...e1Baseline, archiveBatchId: 'batch-2' }],
+        allGroupExpenses: [e1Baseline],
         liveSettlements: [],
         archivedSettlements: [s1, s3],
       }),
     ).toEqual({ restorable: [s3], orphaned: [s1] });
+
+    // 3-party simplified settlement: B1 (Asha/Bharat) -> Chitra paid Asha -> Bharat settled Chitra
+    // Live nets are {0, 0, 0}; S1 (Bharat -> Asha) must NOT re-activate and flip Asha negative
+    const eChitra: LedgerExpenseInput = {
+      payerUserId: 'chitra',
+      amountPaise: 100_000,
+      splits: [
+        { userId: 'asha', sharePaise: 50_000 },
+        { userId: 'chitra', sharePaise: 50_000 },
+      ],
+    };
+    const sBharatToChitra: LedgerSettlementInput = {
+      fromUserId: 'bharat',
+      toUserId: 'chitra',
+      amountPaise: 50_000,
+    };
+    expect(
+      partitionArchivedSettlementsByArchiveBatch({
+        cohortExpenses: [{ ...e1Baseline, archiveBatchId: 'batch-1' }],
+        allGroupExpenses: [e1Baseline, eChitra],
+        liveSettlements: [sBharatToChitra],
+        archivedSettlements: [s1],
+      }),
+    ).toEqual({ restorable: [], orphaned: [s1] });
+
+    // Partial settlements + odd-paise 3-way split rounding: ₹100.00 / 3 -> partial live payment leaves exact remainder
+    const eOddThird: LedgerExpenseInput = {
+      payerUserId: 'asha',
+      amountPaise: 10_000,
+      splits: [
+        { userId: 'asha', sharePaise: 3_334 },
+        { userId: 'bharat', sharePaise: 3_333 },
+        { userId: 'chitra', sharePaise: 3_333 },
+      ],
+    };
+    const sB1 = {
+      id: 'sb1',
+      archiveBatchId: 'batch-odd',
+      fromUserId: 'bharat',
+      toUserId: 'asha',
+      amountPaise: 2_000,
+    };
+    const sB2 = {
+      id: 'sb2',
+      archiveBatchId: 'batch-odd',
+      fromUserId: 'bharat',
+      toUserId: 'asha',
+      amountPaise: 1_333,
+    };
+    expect(
+      partitionArchivedSettlementsByArchiveBatch({
+        cohortExpenses: [{ ...eOddThird, archiveBatchId: 'batch-odd' }],
+        allGroupExpenses: [eOddThird],
+        liveSettlements: [{ fromUserId: 'bharat', toUserId: 'asha', amountPaise: 1_333 }],
+        archivedSettlements: [sB1, sB2],
+      }),
+    ).toEqual({ restorable: [sB1], orphaned: [sB2] });
   });
 });

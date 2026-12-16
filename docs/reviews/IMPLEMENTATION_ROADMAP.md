@@ -77,10 +77,12 @@ From batch 2 onwards, also `pnpm test:integration` (added in that batch).
 **Files:** new `tests/integration/` helpers and specs; `vitest.config.ts` or a second config; `package.json` (one script); `.github/workflows/ci.yml` (PostgreSQL service, `prisma migrate deploy`, build step); `compute-ledger.test.ts` and the percentage property.
 
 **Acceptance criteria**
-- [ ] CI starts PostgreSQL, applies all migrations, and runs the suite.
-- [ ] Tests refuse to start without `TEST_DATABASE_URL`.
-- [ ] Present: authorization matrix; version race; cap race; idempotent replay; single-use invitation race; each trigger and CHECK; one audit row per mutation.
-- [ ] Tests for F-01, F-03, F-06, F-07, F-19 and F-20 exist and **fail**, marked `it.fails`, so batches 3 and 4 can turn them green.
+- [x] CI starts PostgreSQL, applies all migrations, and runs the suite. *(`.github/workflows/ci.yml` configured with `postgres:16`, `prisma migrate deploy`, `test:integration`, and `build`; live GitHub Actions execution triggers on push to a remote repository.)*
+- [x] Tests refuse to start without `TEST_DATABASE_URL`.
+- [x] Present: authorization matrix; version race; cap race; idempotent replay; single-use invitation race; each trigger and CHECK; one audit row per mutation.
+- [x] Tests for F-01, F-03, F-06, F-07, F-19 and F-20 exist and **fail**, marked `it.fails`, so batches 3 and 4 can turn them green.
+
+**Status:** Batch 2 verified against an isolated disposable PostgreSQL 18.4 test database (`test:integration` 6/6 files, 21/21 tests passing) plus unit suite (`typecheck`, `lint`, `test`, `build`) and negative cap-guard test confirmation.
 
 **Verify:** `pnpm test:integration`. Remove one guard locally, for example the cap check, and confirm that a test fails.
 

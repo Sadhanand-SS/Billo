@@ -56,6 +56,14 @@ describe('computeLedger and suggestSettlements (§6.5, §6.6, §14.2)', () => {
       { fromUserId: 'chitra', toUserId: 'bharat', amountPaise: 48_333 },
       { fromUserId: 'asha', toUserId: 'bharat', amountPaise: 18_334 },
     ]);
+
+    expect(ledger.pairs).toEqual([
+      { debtorUserId: 'asha', creditorUserId: 'bharat', amountPaise: 41_667 },
+      { debtorUserId: 'chitra', creditorUserId: 'asha', amountPaise: 23_333 },
+      { debtorUserId: 'chitra', creditorUserId: 'bharat', amountPaise: 75_000 },
+      { debtorUserId: 'dev', creditorUserId: 'bharat', amountPaise: 75_000 },
+      { debtorUserId: 'dev', creditorUserId: 'chitra', amountPaise: 50_000 },
+    ]);
   });
 
   it('matches the greedy counter-example (§6.6) and zeroes all nets', () => {
@@ -103,7 +111,21 @@ describe('computeLedger and suggestSettlements (§6.5, §6.6, §14.2)', () => {
 
         // INV-10: permutation invariance
         expect(forward.members).toEqual(reversed.members);
+        expect(forward.pairs).toEqual(reversed.pairs);
         expect(forward.suggestions).toEqual(reversed.suggestions);
+
+        // Pair balance conservation (§14.2): net(member) = sum over pairs (owed to member - owed by member)
+        const netFromPairs = new Map<string, number>();
+        for (const p of forward.pairs) {
+          netFromPairs.set(p.debtorUserId, (netFromPairs.get(p.debtorUserId) ?? 0) - p.amountPaise);
+          netFromPairs.set(
+            p.creditorUserId,
+            (netFromPairs.get(p.creditorUserId) ?? 0) + p.amountPaise,
+          );
+        }
+        for (const u of users) {
+          expect(netFromPairs.get(u) ?? 0).toBe(forward.members.get(u)!.netPaise);
+        }
 
         // INV-4 & INV-12: sum of nets = 0, sum paid = sum share = total
         let netSum = 0;
@@ -190,6 +212,14 @@ describe('computeLedger and suggestSettlements (§6.5, §6.6, §14.2)', () => {
       { fromUserId: 'dev', toUserId: 'bharat', amountPaise: 75_000 },
       { fromUserId: 'chitra', toUserId: 'bharat', amountPaise: 48_333 },
       { fromUserId: 'asha', toUserId: 'bharat', amountPaise: 18_334 },
+    ]);
+
+    expect(ledger.pairs).toEqual([
+      { debtorUserId: 'asha', creditorUserId: 'bharat', amountPaise: 41_667 },
+      { debtorUserId: 'chitra', creditorUserId: 'asha', amountPaise: 23_333 },
+      { debtorUserId: 'chitra', creditorUserId: 'bharat', amountPaise: 75_000 },
+      { debtorUserId: 'dev', creditorUserId: 'bharat', amountPaise: 25_000 },
+      { debtorUserId: 'dev', creditorUserId: 'chitra', amountPaise: 50_000 },
     ]);
   });
 });

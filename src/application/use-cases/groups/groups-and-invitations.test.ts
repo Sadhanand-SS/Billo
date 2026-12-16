@@ -353,8 +353,8 @@ function createGroupsHarness() {
   };
 }
 
-describe('Phase 3 Groups & Invitations use cases', () => {
-  it('creates a group, issues hashed invite links, and allows only one winner on a single-use race', async () => {
+describe('Groups & Invitations use-case wiring (in-memory harness)', () => {
+  it('wires group creation, hashed token generation, and concurrent fake acceptance', async () => {
     const h = createGroupsHarness();
     const created = await h.groupUseCases.createGroup({
       name: 'Goa Trip',
@@ -399,7 +399,7 @@ describe('Phase 3 Groups & Invitations use cases', () => {
     }
   });
 
-  it('enforces authorization matrix: non-members, pending invitees, former members, and ownership transfer', async () => {
+  it('wires role/membership checks and ownership transfer through fake repositories', async () => {
     const h = createGroupsHarness();
     const created = await h.groupUseCases.createGroup({
       name: 'Flat 402',

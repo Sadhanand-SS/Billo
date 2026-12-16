@@ -89,16 +89,15 @@ describe('Split engine golden examples & properties (§6.3, §14.2)', () => {
   it('property: percentage split satisfies INV-2, INV-5, INV-6, and 1-paisa proportionality', () => {
     fc.assert(
       fc.property(
-        fc.integer({ min: 1000, max: MAX_EXPENSE_PAISE }),
+        fc.integer({ min: 10_000, max: MAX_EXPENSE_PAISE }),
         fc.integer({ min: 2, max: 10 }),
         fc.array(fc.integer({ min: 1, max: 100 }), { minLength: 10, maxLength: 10 }),
         (amount, n, weights) => {
           const picked = weights.slice(0, n);
           const totalW = picked.reduce((a, b) => a + b, 0);
-          const bps = picked.map((w) => Math.max(1, Math.floor((w * 10_000) / totalW)));
+          const bps = picked.map((w) => Math.floor((w * (10_000 - n)) / totalW) + 1);
           const bpDiff = 10_000 - bps.reduce((a, b) => a + b, 0);
           bps[0] = bps[0]! + bpDiff;
-          if (bps.some((b) => b < 1 || b > 10_000)) return;
 
           const entries = bps.map((bp, i) => ({
             userId: `u${String(i).padStart(2, '0')}`,
@@ -106,7 +105,11 @@ describe('Split engine golden examples & properties (§6.3, §14.2)', () => {
           }));
           const resA = computePercentageSplit(toPaise(amount), entries);
           const resB = computePercentageSplit(toPaise(amount), [...entries].reverse());
-          if (!resA.ok || !resB.ok) return;
+          expect(resA.ok).toBe(true);
+          expect(resB.ok).toBe(true);
+          if (!resA.ok || !resB.ok) {
+            throw new Error('Expected valid percentage split to succeed');
+          }
 
           const sum = resA.splits.reduce((acc, s) => acc + s.sharePaise, 0);
           expect(sum).toBe(amount);

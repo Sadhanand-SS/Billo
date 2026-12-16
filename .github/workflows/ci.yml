@@ -10,6 +10,21 @@ jobs:
   verify:
     runs-on: ubuntu-latest
 
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: billo_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
     steps:
       - uses: actions/checkout@v4
 
@@ -27,9 +42,15 @@ jobs:
 
       - name: Generate Prisma client
         env:
-          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/billo
-          DIRECT_URL: postgresql://postgres:postgres@localhost:5432/billo
+          DATABASE_URL: postgresql://postgres:password@localhost:5432/billo_test
+          DIRECT_URL: postgresql://postgres:password@localhost:5432/billo_test
         run: pnpm exec prisma generate
+
+      - name: Apply database migrations to test DB
+        env:
+          DATABASE_URL: postgresql://postgres:password@localhost:5432/billo_test
+          DIRECT_URL: postgresql://postgres:password@localhost:5432/billo_test
+        run: pnpm exec prisma migrate deploy
 
       - name: Typecheck
         run: pnpm run typecheck
@@ -39,6 +60,22 @@ jobs:
 
       - name: Unit and policy tests
         run: pnpm run test
+
+      - name: PostgreSQL integration tests
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:password@localhost:5432/billo_test
+          BETTER_AUTH_SECRET: ci-test-secret-0123456789abcdef0123456789abcdef
+          BETTER_AUTH_URL: http://127.0.0.1:3000
+        run: pnpm run test:integration
+
+      - name: Production build check
+        env:
+          DATABASE_URL: postgresql://postgres:password@localhost:5432/billo_test
+          DIRECT_URL: postgresql://postgres:password@localhost:5432/billo_test
+          BETTER_AUTH_SECRET: ci-test-secret-0123456789abcdef0123456789abcdef
+          BETTER_AUTH_URL: http://127.0.0.1:3000
+          NEXT_PUBLIC_APP_URL: http://127.0.0.1:3000
+        run: pnpm run build
 
       - name: Dependency audit
         run: pnpm audit --audit-level=high

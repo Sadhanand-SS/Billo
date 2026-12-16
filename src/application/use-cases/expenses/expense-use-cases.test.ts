@@ -101,7 +101,7 @@ function createExpenseHarness() {
   };
 }
 
-describe('Phase 4 Expense use cases and BigInt aggregate guard', () => {
+describe('Expense use-case wiring and BigInt aggregate guard (in-memory fake repo)', () => {
   const groupId = '00000000-0000-4000-8000-000000000001';
 
   it('recomputes shares server-side and rejects future dates (OD-12a)', async () => {
@@ -166,7 +166,7 @@ describe('Phase 4 Expense use cases and BigInt aggregate guard', () => {
     expect(tooBig.ok).toBe(false);
   });
 
-  it('recomputes splits on update and validates version on update/delete (INV-13)', async () => {
+  it('wires update/delete version checks and propagates repository failures', async () => {
     const h = createExpenseHarness();
     const expenseId = '00000000-0000-4000-8000-000000000010';
 
@@ -197,7 +197,7 @@ describe('Phase 4 Expense use cases and BigInt aggregate guard', () => {
     if (!stale.ok) expect(stale.code).toBe('STALE_VERSION');
   });
 
-  it('archives all, restores one/all, and clears all expenses safely', async () => {
+  it('wires archive, restore, and clear-all use cases to repository ports', async () => {
     const h = createExpenseHarness();
     const ashaHeaders = new Headers({ 'x-user-id': 'asha' });
     const expenseId = '00000000-0000-4000-8000-000000000010';

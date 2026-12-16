@@ -9,6 +9,7 @@ import {
   checkClearAllPreconditions,
   checkFormerMemberInvariant,
   computeExpenseEffectDelta,
+  partitionArchivedSettlementsByContext,
 } from './expense-edit-rules';
 
 describe('expense edit & delete domain rules (§7.4 X1-X6, INV-11, OD-2a)', () => {
@@ -181,6 +182,8 @@ describe('expense edit & delete domain rules (§7.4 X1-X6, INV-11, OD-2a)', () =
       checkClearAllPreconditions({
         activeExpenseCount: 2,
         archivedExpenseCount: 0,
+        archivedSettlementCount: 0,
+        hasOrphanedArchivedSettlements: false,
         liveSettlementCount: 1,
         expectedActiveExpenses: 1,
         expectedLiveSettlements: 1,
@@ -192,6 +195,8 @@ describe('expense edit & delete domain rules (§7.4 X1-X6, INV-11, OD-2a)', () =
       checkClearAllPreconditions({
         activeExpenseCount: 1,
         archivedExpenseCount: 0,
+        archivedSettlementCount: 0,
+        hasOrphanedArchivedSettlements: false,
         liveSettlementCount: 2,
         expectedActiveExpenses: 1,
         expectedLiveSettlements: 1,
@@ -200,10 +205,13 @@ describe('expense edit & delete domain rules (§7.4 X1-X6, INV-11, OD-2a)', () =
     ).toMatchObject({ allowed: false, code: 'STALE_VERSION' });
 
     // RC-02 step 2: Settled active expenses MAY be cleared even when archived expenses exist
+    // (as long as archived expenses account for any archived settlements)
     expect(
       checkClearAllPreconditions({
         activeExpenseCount: 1,
         archivedExpenseCount: 1,
+        archivedSettlementCount: 1,
+        hasOrphanedArchivedSettlements: false,
         liveSettlementCount: 1,
         expectedActiveExpenses: 1,
         expectedLiveSettlements: 1,
@@ -211,11 +219,40 @@ describe('expense edit & delete domain rules (§7.4 X1-X6, INV-11, OD-2a)', () =
       }),
     ).toEqual({ allowed: true });
 
-    // When only archived expenses remain (active=0), clearing / resetting settlements is refused
+    // Refuses when orphaned archived settlements exist even if archivedExpenseCount === 0
+    expect(
+      checkClearAllPreconditions({
+        activeExpenseCount: 1,
+        archivedExpenseCount: 0,
+        archivedSettlementCount: 1,
+        hasOrphanedArchivedSettlements: true,
+        liveSettlementCount: 1,
+        expectedActiveExpenses: 1,
+        expectedLiveSettlements: 1,
+        netsBefore: zeroNets,
+      }),
+    ).toMatchObject({ allowed: false, code: 'VALIDATION_FAILED' });
+
+    // When only archived expenses or archived settlements remain (active=0), resetting settlements is refused
     expect(
       checkClearAllPreconditions({
         activeExpenseCount: 0,
         archivedExpenseCount: 1,
+        archivedSettlementCount: 0,
+        hasOrphanedArchivedSettlements: false,
+        liveSettlementCount: 1,
+        expectedActiveExpenses: 0,
+        expectedLiveSettlements: 1,
+        netsBefore: unsettledNets,
+      }),
+    ).toMatchObject({ allowed: false, code: 'VALIDATION_FAILED' });
+
+    expect(
+      checkClearAllPreconditions({
+        activeExpenseCount: 0,
+        archivedExpenseCount: 0,
+        archivedSettlementCount: 1,
+        hasOrphanedArchivedSettlements: true,
         liveSettlementCount: 1,
         expectedActiveExpenses: 0,
         expectedLiveSettlements: 1,
@@ -228,6 +265,8 @@ describe('expense edit & delete domain rules (§7.4 X1-X6, INV-11, OD-2a)', () =
       checkClearAllPreconditions({
         activeExpenseCount: 0,
         archivedExpenseCount: 0,
+        archivedSettlementCount: 0,
+        hasOrphanedArchivedSettlements: false,
         liveSettlementCount: 0,
         expectedActiveExpenses: 0,
         expectedLiveSettlements: 0,
@@ -240,6 +279,8 @@ describe('expense edit & delete domain rules (§7.4 X1-X6, INV-11, OD-2a)', () =
       checkClearAllPreconditions({
         activeExpenseCount: 1,
         archivedExpenseCount: 0,
+        archivedSettlementCount: 0,
+        hasOrphanedArchivedSettlements: false,
         liveSettlementCount: 0,
         expectedActiveExpenses: 1,
         expectedLiveSettlements: 0,
@@ -252,6 +293,8 @@ describe('expense edit & delete domain rules (§7.4 X1-X6, INV-11, OD-2a)', () =
       checkClearAllPreconditions({
         activeExpenseCount: 2,
         archivedExpenseCount: 0,
+        archivedSettlementCount: 0,
+        hasOrphanedArchivedSettlements: false,
         liveSettlementCount: 1,
         expectedActiveExpenses: 2,
         expectedLiveSettlements: 1,
@@ -259,16 +302,59 @@ describe('expense edit & delete domain rules (§7.4 X1-X6, INV-11, OD-2a)', () =
       }),
     ).toEqual({ allowed: true });
 
-    // Resetting orphaned settlements (active=0, archived=0, liveSettlements>0) allowed
+    // Resetting orphaned live settlements (active=0, archived=0, liveSettlements>0) allowed
     expect(
       checkClearAllPreconditions({
         activeExpenseCount: 0,
         archivedExpenseCount: 0,
+        archivedSettlementCount: 0,
+        hasOrphanedArchivedSettlements: false,
         liveSettlementCount: 1,
         expectedActiveExpenses: 0,
         expectedLiveSettlements: 1,
         netsBefore: unsettledNets,
       }),
     ).toEqual({ allowed: true });
+  });
+
+  it('partitions archived settlements into restorable vs orphaned based on live + archived debt context', () => {
+    const s1 = { id: 's1', fromUserId: 'bharat', toUserId: 'asha', amountPaise: 50_000 };
+    const s2 = { id: 's2', fromUserId: 'bharat', toUserId: 'asha', amountPaise: 50_000 };
+
+    // Restorable when E1 is still unpaid
+    expect(
+      partitionArchivedSettlementsByContext({
+        baseExpenses: [e1Baseline],
+        baseSettlements: [],
+        archivedSettlements: [s1],
+      }),
+    ).toEqual({ restorable: [s1], orphaned: [] });
+
+    // Orphaned when E1 was already settled by live S2
+    expect(
+      partitionArchivedSettlementsByContext({
+        baseExpenses: [e1Baseline],
+        baseSettlements: [s1Settlement],
+        archivedSettlements: [s1],
+      }),
+    ).toEqual({ restorable: [], orphaned: [s1] });
+
+    // Orphaned when E1 was soft-deleted / absent
+    expect(
+      partitionArchivedSettlementsByContext({
+        baseExpenses: [],
+        baseSettlements: [],
+        archivedSettlements: [s1],
+      }),
+    ).toEqual({ restorable: [], orphaned: [s1] });
+
+    // Multi-settlement capacity: only the first ₹500 settlement fits E1; second is orphaned
+    expect(
+      partitionArchivedSettlementsByContext({
+        baseExpenses: [e1Baseline],
+        baseSettlements: [],
+        archivedSettlements: [s1, s2],
+      }),
+    ).toEqual({ restorable: [s1], orphaned: [s2] });
   });
 });

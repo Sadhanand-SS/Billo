@@ -339,9 +339,13 @@ export async function unarchiveExpenseAction(
   }
 }
 
-export async function unarchiveAllExpensesAction(
-  rawInput: unknown,
-): Promise<ActionResult<{ restoredCount: number; restoredSettlementCount: number }>> {
+export async function unarchiveAllExpensesAction(rawInput: unknown): Promise<
+  ActionResult<{
+    restoredCount: number;
+    restoredSettlementCount: number;
+    voidedOrphanedSettlementCount: number;
+  }>
+> {
   const parsed = groupExpensesBulkSchema.safeParse(rawInput);
   if (!parsed.success) {
     return fail('VALIDATION_FAILED', 'Invalid group.');

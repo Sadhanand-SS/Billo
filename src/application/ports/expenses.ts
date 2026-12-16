@@ -156,8 +156,15 @@ export interface ExpenseRepositoryPort {
   unarchiveAllExpenses(input: {
     groupId: string;
     actorUserId: string;
+    now: Date;
     requestId: string;
-  }): Promise<ActionResult<{ restoredCount: number; restoredSettlementCount: number }>>;
+  }): Promise<
+    ActionResult<{
+      restoredCount: number;
+      restoredSettlementCount: number;
+      voidedOrphanedSettlementCount: number;
+    }>
+  >;
 
   clearAllExpenses(input: {
     groupId: string;

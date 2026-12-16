@@ -111,7 +111,7 @@ From batch 2 onwards, also `pnpm test:integration` (added in that batch).
 
 **Verify:** standard and integration checks; the property test "clear always ends at zero"; a manual pass with two users.
 
-**Status:** Batch 3 code changes, 2 migrations, unit tests, production build, and 7 PostgreSQL 18.4 integration suites (26 tests including `clearAll` property test and promoted `F-01`, `F-03`, `F-07`, `F-19`, `F-20` specs) verified green; manual two-user browser pass and applying the two new migrations to Neon production await owner deployment.
+**Status:** Batch 3 code changes, 2 migrations, orphaned-archived-settlement remediation (`partitionArchivedSettlementsByContext`, `Clear All` orphaned-settlement guard, and safe `Restore All` orphan voiding with `SETTLEMENT_VOIDED` audit), unit tests, production build, and 7 PostgreSQL 18.4 integration suites (28 tests including `clearAll` property test and promoted `F-01`, `F-03`, `F-07`, `F-19`, `F-20` specs) verified green; manual two-user browser pass and applying the two new migrations to Neon production await owner deployment.
 
 ---
 

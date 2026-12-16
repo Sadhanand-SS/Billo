@@ -1,9 +1,12 @@
 import {
   type LedgerExpenseInput,
+  type LedgerSettlementInput,
   computeNetBalances,
   diffNetBalances,
 } from '../ledger/net-balances';
 import { type MembershipSnapshot, requireActiveMember } from '../policies/group-policies';
+import { toPaise } from '../money/paise';
+import { maxSettlementAllowedPaise } from '../settlement/settlement-rules';
 
 export type ExpenseEditDecision =
   | { allowed: true }
@@ -108,16 +111,56 @@ export type ClearAllPreconditionDecision =
       message: string;
     };
 
+export type ArchivedSettlementPartition<T extends LedgerSettlementInput> = {
+  restorable: T[];
+  orphaned: T[];
+};
+
+/**
+ * Classifies archived settlements into:
+ * - `restorable`: settlements whose payer->payee direction and amount fit within the remaining
+ *   debt capacity of `baseExpenses` minus `baseSettlements` (in chronological order),
+ * - `orphaned`: settlements whose underlying expense debt was deleted, voided, or already settled
+ *   elsewhere, so restoring them would invent negative/reversed balances without expense backing.
+ */
+export function partitionArchivedSettlementsByContext<T extends LedgerSettlementInput>(params: {
+  baseExpenses: readonly LedgerExpenseInput[];
+  baseSettlements: readonly LedgerSettlementInput[];
+  archivedSettlements: readonly T[];
+}): ArchivedSettlementPartition<T> {
+  const runningNets = new Map(computeNetBalances(params.baseExpenses, params.baseSettlements));
+  const restorable: T[] = [];
+  const orphaned: T[] = [];
+
+  for (const s of params.archivedSettlements) {
+    const payerNet = runningNets.get(s.fromUserId) ?? 0;
+    const payeeNet = runningNets.get(s.toUserId) ?? 0;
+    const maxAllowed = maxSettlementAllowedPaise(toPaise(payerNet), toPaise(payeeNet));
+
+    if (s.amountPaise > 0 && maxAllowed >= s.amountPaise) {
+      restorable.push(s);
+      runningNets.set(s.fromUserId, toPaise(payerNet + s.amountPaise));
+      runningNets.set(s.toUserId, toPaise(payeeNet - s.amountPaise));
+    } else {
+      orphaned.push(s);
+    }
+  }
+
+  return { restorable, orphaned };
+}
+
 /**
  * RC-02 (step 2) & RC-04: Precondition checks executed inside the group lock before clearing
- * or resetting settlements. Because archived expenses and archived settlements no longer affect
- * active balances, clearing active expenses is permitted alongside archived records as long as
- * all active balances are settled (₹0.00). Resetting settlements when no active expenses remain
- * still refuses if any archived expenses exist.
+ * or resetting settlements. Archived records are tolerated alongside settled active expenses
+ * ONLY when archived expenses themselves account for every archived settlement. When orphaned
+ * archived settlements exist (including when `archivedExpenseCount === 0`), Clear All / Reset
+ * refuses so orphaned settlements are resolved through Restore all first.
  */
 export function checkClearAllPreconditions(params: {
   activeExpenseCount: number;
   archivedExpenseCount: number;
+  archivedSettlementCount: number;
+  hasOrphanedArchivedSettlements: boolean;
   liveSettlementCount: number;
   expectedActiveExpenses: number;
   expectedLiveSettlements: number;
@@ -135,11 +178,12 @@ export function checkClearAllPreconditions(params: {
   }
 
   if (params.activeExpenseCount === 0) {
-    if (params.archivedExpenseCount > 0) {
+    if (params.archivedExpenseCount > 0 || params.archivedSettlementCount > 0) {
       return {
         allowed: false,
         code: 'VALIDATION_FAILED',
-        message: 'Only archived expenses remain. Restore them before resetting leftover settlements.',
+        message:
+          'Archived expenses or settlements remain. Run Restore all before resetting leftover settlements.',
       };
     }
     if (params.liveSettlementCount === 0) {
@@ -150,6 +194,15 @@ export function checkClearAllPreconditions(params: {
       };
     }
     return { allowed: true };
+  }
+
+  if (params.hasOrphanedArchivedSettlements) {
+    return {
+      allowed: false,
+      code: 'VALIDATION_FAILED',
+      message:
+        'Archived settlements remain without matching archived expenses. Run Restore all to resolve them before clearing.',
+    };
   }
 
   const hasUnsettledBalances = Array.from(params.netsBefore.values()).some((net) => net !== 0);

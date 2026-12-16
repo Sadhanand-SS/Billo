@@ -67,7 +67,11 @@ function createExpenseHarness() {
       return ok({ id: input.expenseId });
     },
     async unarchiveAllExpenses() {
-      return ok({ restoredCount: stored.length, restoredSettlementCount: 0 });
+      return ok({
+        restoredCount: stored.length,
+        restoredSettlementCount: 0,
+        voidedOrphanedSettlementCount: 0,
+      });
     },
     async clearAllExpenses(input) {
       if (input.expected.activeExpenses !== stored.length || input.expected.liveSettlements !== 1) {
@@ -226,7 +230,7 @@ describe('Expense use-case wiring and BigInt aggregate guard (in-memory fake rep
     const restoredAll = await h.useCases.unarchiveAllExpenses({ groupId, headers: ashaHeaders });
     expect(restoredAll).toEqual({
       ok: true,
-      data: { restoredCount: 1, restoredSettlementCount: 0 },
+      data: { restoredCount: 1, restoredSettlementCount: 0, voidedOrphanedSettlementCount: 0 },
     });
 
     const staleClear = await h.useCases.clearAllExpenses({

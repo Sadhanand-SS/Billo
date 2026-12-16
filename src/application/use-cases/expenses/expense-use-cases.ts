@@ -373,7 +373,13 @@ export function createExpenseUseCases(deps: ExpenseUseCaseDeps) {
     async unarchiveAllExpenses(input: {
       groupId: string;
       headers: Headers;
-    }): Promise<ActionResult<{ restoredCount: number; restoredSettlementCount: number }>> {
+    }): Promise<
+      ActionResult<{
+        restoredCount: number;
+        restoredSettlementCount: number;
+        voidedOrphanedSettlementCount: number;
+      }>
+    > {
       const requestId = deps.ids.nextId();
       const session = await deps.authProvider.getSession(input.headers);
       if (!session) {
@@ -386,6 +392,7 @@ export function createExpenseUseCases(deps: ExpenseUseCaseDeps) {
       const result = await deps.expenseRepo.unarchiveAllExpenses({
         groupId: input.groupId,
         actorUserId: session.user.id,
+        now: deps.clock.now(),
         requestId,
       });
 

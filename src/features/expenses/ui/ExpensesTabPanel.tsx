@@ -161,6 +161,7 @@ export function ExpensesTabPanel({
     hasGroupSettlements,
     hasAnyArchived,
     resetBlockedByArchived,
+    clearBlockedByOrphanedArchivedSettlements,
     clearAllBlockedByUnsettled,
     canResetOrphanedSettlements,
   } = computeExpensesBulkState({
@@ -402,12 +403,14 @@ export function ExpensesTabPanel({
                   <Tooltip
                     title={
                       resetBlockedByArchived
-                        ? 'Restore archived expenses before resetting leftover settlements.'
-                        : clearAllBlockedByUnsettled
-                          ? 'Record settlements until all balances reach ₹0.00 before clearing expenses.'
-                          : canResetOrphanedSettlements
-                            ? 'Void leftover settlements so all group balances return to ₹0.00'
-                            : 'Clear settled expenses from this group'
+                        ? 'Restore archived expenses or settlements before resetting leftover settlements.'
+                        : clearBlockedByOrphanedArchivedSettlements
+                          ? 'Archived settlements remain without matching archived expenses. Run Restore all before clearing.'
+                          : clearAllBlockedByUnsettled
+                            ? 'Record settlements until all balances reach ₹0.00 before clearing expenses.'
+                            : canResetOrphanedSettlements
+                              ? 'Void leftover settlements so all group balances return to ₹0.00'
+                              : 'Clear settled expenses from this group'
                     }
                   >
                     <span>
@@ -416,6 +419,7 @@ export function ExpensesTabPanel({
                         color="error"
                         disabled={
                           resetBlockedByArchived ||
+                          clearBlockedByOrphanedArchivedSettlements ||
                           (!canResetOrphanedSettlements &&
                             (groupActiveCount === 0 || clearAllBlockedByUnsettled)) ||
                           bulkBusy
@@ -1007,25 +1011,35 @@ export function ExpensesTabPanel({
                     return;
                   }
                   setShowArchived(false);
-                  const parts: string[] = [];
+                  const restoredParts: string[] = [];
                   if (res.data.restoredCount > 0) {
-                    parts.push(
+                    restoredParts.push(
                       `${res.data.restoredCount} ${
                         res.data.restoredCount === 1 ? 'expense' : 'expenses'
                       }`,
                     );
                   }
                   if (res.data.restoredSettlementCount > 0) {
-                    parts.push(
+                    restoredParts.push(
                       `${res.data.restoredSettlementCount} ${
                         res.data.restoredSettlementCount === 1 ? 'settlement' : 'settlements'
                       }`,
                     );
                   }
-                  refreshExpensesView(
-                    'success',
-                    `Restored ${parts.length > 0 ? parts.join(' and ') : 'archived records'}. Balances and analytics updated.`,
-                  );
+                  const segments: string[] = [];
+                  if (restoredParts.length > 0) {
+                    segments.push(`Restored ${restoredParts.join(' and ')}`);
+                  }
+                  if (res.data.voidedOrphanedSettlementCount > 0) {
+                    segments.push(
+                      `voided ${res.data.voidedOrphanedSettlementCount} orphaned ${
+                        res.data.voidedOrphanedSettlementCount === 1 ? 'settlement' : 'settlements'
+                      }`,
+                    );
+                  }
+                  const summary =
+                    segments.length > 0 ? segments.join(' and ') : 'Updated archived records';
+                  refreshExpensesView('success', `${summary}. Balances and analytics updated.`);
                 }}
               >
                 Restore all
@@ -1037,9 +1051,9 @@ export function ExpensesTabPanel({
             <Stack spacing={1.25} sx={{ mt: 2 }}>
               {data.archivedExpenses.length === 0 && archivedSettlementCount > 0 ? (
                 <Typography variant="body2" sx={{ color: billoVars.color.text.secondary }}>
-                  Archived settlements ({archivedSettlementCount}) are still set aside while all
-                  expenses have been restored individually. Choose Restore all to bring those
-                  settlements back into active balances.
+                  Archived settlements ({archivedSettlementCount}) remain set aside after expenses
+                  were restored or removed. Choose Restore all to re-link valid settlements or
+                  safely void orphaned ones.
                 </Typography>
               ) : null}
               {data.archivedExpenses.map((item) => (

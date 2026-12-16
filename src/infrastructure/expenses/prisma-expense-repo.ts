@@ -13,6 +13,7 @@ import {
   canEditExpense,
   checkClearAllPreconditions,
   checkFormerMemberInvariant,
+  partitionArchivedSettlementsByContext,
 } from '@/domain/expense-edit/expense-edit-rules';
 import type { ExpenseCategoryValue } from '@/domain/expenses/categories';
 import { computeNetBalances, diffNetBalances } from '@/domain/ledger/net-balances';
@@ -857,14 +858,24 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
   async unarchiveAllExpenses(input: {
     groupId: string;
     actorUserId: string;
+    now: Date;
     requestId: string;
-  }): Promise<ActionResult<{ restoredCount: number; restoredSettlementCount: number }>> {
+  }): Promise<
+    ActionResult<{
+      restoredCount: number;
+      restoredSettlementCount: number;
+      voidedOrphanedSettlementCount: number;
+    }>
+  > {
+    const ORPHANED_VOID_REASON =
+      'Voided automatically on restore: underlying expense debt was already settled or deleted';
+
     return runFinancialMutation({
       actorUserId: input.actorUserId,
       groupId: input.groupId,
       requestId: input.requestId,
       work: async (tx) => {
-        const [expenses, settlements, members] = await Promise.all([
+        const [expenses, settlements, liveExpenses, liveSettlements, members] = await Promise.all([
           tx.expense.findMany({
             where: { groupId: input.groupId, deletedAt: null, archivedAt: { not: null } },
             select: {
@@ -878,6 +889,25 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
             where: { groupId: input.groupId, voidedAt: null, archivedAt: { not: null } },
             select: {
               id: true,
+              fromUserId: true,
+              toUserId: true,
+              amountPaise: true,
+              settledOn: true,
+              note: true,
+            },
+            orderBy: [{ settledOn: 'asc' }, { createdAt: 'asc' }],
+          }),
+          tx.expense.findMany({
+            where: { groupId: input.groupId, ...LIVE_EXPENSE_WHERE },
+            select: {
+              payerUserId: true,
+              amountPaise: true,
+              splits: { select: { userId: true, sharePaise: true } },
+            },
+          }),
+          tx.settlement.findMany({
+            where: { groupId: input.groupId, ...LIVE_SETTLEMENT_WHERE },
+            select: {
               fromUserId: true,
               toUserId: true,
               amountPaise: true,
@@ -899,9 +929,17 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
           };
         }
 
+        // Archived settlements whose backing expense debt no longer exists (deleted, cleared, or
+        // already settled by a newer settlement) must never re-enter live net calculations.
+        const { restorable, orphaned } = partitionArchivedSettlementsByContext({
+          baseExpenses: [...liveExpenses, ...expenses],
+          baseSettlements: liveSettlements,
+          archivedSettlements: settlements,
+        });
+
         const activeSet = new Set(members.filter((m) => m.status === 'ACTIVE').map((m) => m.userId));
         const nameById = new Map(members.map((m) => [m.userId, m.user.name]));
-        const movedNets = computeNetBalances(expenses, settlements);
+        const movedNets = computeNetBalances(expenses, restorable);
 
         for (const [userId, net] of movedNets.entries()) {
           if (net !== 0 && !activeSet.has(userId)) {
@@ -917,7 +955,8 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
         }
 
         const expenseIds = expenses.map((e) => e.id);
-        const settlementIds = settlements.map((s) => s.id);
+        const restorableIds = restorable.map((s) => s.id);
+        const orphanedIds = orphaned.map((s) => s.id);
         const clearMark = { archivedAt: null, archivedBy: null };
 
         if (expenseIds.length > 0) {
@@ -930,10 +969,60 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
           });
         }
 
-        if (settlementIds.length > 0) {
+        if (restorableIds.length > 0) {
           await tx.settlement.updateMany({
-            where: { id: { in: settlementIds } },
+            where: { id: { in: restorableIds } },
             data: clearMark,
+          });
+        }
+
+        if (orphanedIds.length > 0) {
+          // settlement_guard() forbids simultaneous unarchive+void or voiding while archived_at IS NOT NULL,
+          // so clear archive flags first and void in the second statement inside the same transaction.
+          await tx.settlement.updateMany({
+            where: { id: { in: orphanedIds } },
+            data: clearMark,
+          });
+          await tx.settlement.updateMany({
+            where: { id: { in: orphanedIds } },
+            data: {
+              voidedAt: input.now,
+              voidedBy: input.actorUserId,
+              voidReason: ORPHANED_VOID_REASON,
+            },
+          });
+
+          await tx.auditEvent.createMany({
+            data: orphaned.map((s) => ({
+              groupId: input.groupId,
+              actorUserId: input.actorUserId,
+              action: 'SETTLEMENT_VOIDED' as const,
+              entityType: 'SETTLEMENT' as const,
+              entityId: s.id,
+              before: {
+                id: s.id,
+                fromUserId: s.fromUserId,
+                toUserId: s.toUserId,
+                amountPaise: s.amountPaise,
+                settledOn: utcDateToDateString(s.settledOn),
+                note: s.note,
+                voidedAt: null,
+                wasArchived: true,
+              },
+              after: {
+                id: s.id,
+                fromUserId: s.fromUserId,
+                toUserId: s.toUserId,
+                amountPaise: s.amountPaise,
+                settledOn: utcDateToDateString(s.settledOn),
+                note: s.note,
+                voidedAt: input.now.toISOString(),
+                voidedBy: input.actorUserId,
+                voidReason: ORPHANED_VOID_REASON,
+              },
+              effects: { netDelta: {} },
+              requestId: input.requestId,
+            })),
           });
         }
 
@@ -941,7 +1030,8 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
           ok: true,
           data: {
             restoredCount: expenseIds.length,
-            restoredSettlementCount: settlementIds.length,
+            restoredSettlementCount: restorableIds.length,
+            voidedOrphanedSettlementCount: orphanedIds.length,
           },
           audit: {
             action: 'EXPENSES_RESTORED',
@@ -950,9 +1040,11 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
             before: null,
             after: {
               expenseIds,
-              settlementIds,
+              settlementIds: restorableIds,
+              voidedOrphanedSettlementIds: orphanedIds,
               restoredCount: expenseIds.length,
-              restoredSettlementCount: settlementIds.length,
+              restoredSettlementCount: restorableIds.length,
+              voidedOrphanedSettlementCount: orphanedIds.length,
             },
           },
         };
@@ -983,30 +1075,54 @@ export class PrismaExpenseRepository implements ExpenseRepositoryPort {
           return { ok: false, result: fail(clearPolicy.code, clearPolicy.message) };
         }
 
-        const [existingList, archivedCount, activeSettlements, members] = await Promise.all([
-          tx.expense.findMany({
-            where: { groupId: input.groupId, ...LIVE_EXPENSE_WHERE },
-            include: {
-              splits: {
-                orderBy: { userId: 'asc' },
+        const [existingList, archivedExpenses, archivedSettlements, activeSettlements, members] =
+          await Promise.all([
+            tx.expense.findMany({
+              where: { groupId: input.groupId, ...LIVE_EXPENSE_WHERE },
+              include: {
+                splits: {
+                  orderBy: { userId: 'asc' },
+                },
               },
-            },
-          }),
-          tx.expense.count({
-            where: { groupId: input.groupId, deletedAt: null, archivedAt: { not: null } },
-          }),
-          tx.settlement.findMany({
-            where: { groupId: input.groupId, ...LIVE_SETTLEMENT_WHERE },
-          }),
-          tx.groupMember.findMany({
-            where: { groupId: input.groupId },
-            include: { user: { select: { name: true } } },
-          }),
-        ]);
+            }),
+            tx.expense.findMany({
+              where: { groupId: input.groupId, deletedAt: null, archivedAt: { not: null } },
+              select: {
+                payerUserId: true,
+                amountPaise: true,
+                splits: { select: { userId: true, sharePaise: true } },
+              },
+            }),
+            tx.settlement.findMany({
+              where: { groupId: input.groupId, voidedAt: null, archivedAt: { not: null } },
+              select: {
+                id: true,
+                fromUserId: true,
+                toUserId: true,
+                amountPaise: true,
+              },
+              orderBy: [{ settledOn: 'asc' }, { createdAt: 'asc' }],
+            }),
+            tx.settlement.findMany({
+              where: { groupId: input.groupId, ...LIVE_SETTLEMENT_WHERE },
+            }),
+            tx.groupMember.findMany({
+              where: { groupId: input.groupId },
+              include: { user: { select: { name: true } } },
+            }),
+          ]);
+
+        const archivedCheck = partitionArchivedSettlementsByContext({
+          baseExpenses: archivedExpenses,
+          baseSettlements: [],
+          archivedSettlements,
+        });
 
         const precondition = checkClearAllPreconditions({
           activeExpenseCount: existingList.length,
-          archivedExpenseCount: archivedCount,
+          archivedExpenseCount: archivedExpenses.length,
+          archivedSettlementCount: archivedSettlements.length,
+          hasOrphanedArchivedSettlements: archivedCheck.orphaned.length > 0,
           liveSettlementCount: activeSettlements.length,
           expectedActiveExpenses: input.expected.activeExpenses,
           expectedLiveSettlements: input.expected.liveSettlements,

@@ -55,9 +55,13 @@ describe('Batch 3 PostgreSQL Archive, Restore, Clear & Guard compliance (§6.9, 
     const restored1 = await testRepos.expenses.unarchiveAllExpenses({
       groupId,
       actorUserId: owner.id,
+      now: NOW,
       requestId: uuid(),
     });
-    expect(restored1).toEqual({ ok: true, data: { restoredCount: 1, restoredSettlementCount: 0 } });
+    expect(restored1).toEqual({
+      ok: true,
+      data: { restoredCount: 1, restoredSettlementCount: 0, voidedOrphanedSettlementCount: 0 },
+    });
     expect(await netsOf(groupId, owner.id)).toEqual({ [owner.id]: 50_000, [bharat.id]: -50_000 });
 
     // 2. Partial settlement ₹300 -> archive both together -> nets 0 -> restore single expense -> +₹500 / -₹500 (S stays archived) -> restore all -> +₹200 / -₹200
@@ -106,11 +110,12 @@ describe('Batch 3 PostgreSQL Archive, Restore, Clear & Guard compliance (§6.9, 
     const restoredSettlementToo = await testRepos.expenses.unarchiveAllExpenses({
       groupId,
       actorUserId: owner.id,
+      now: NOW,
       requestId: uuid(),
     });
     expect(restoredSettlementToo).toEqual({
       ok: true,
-      data: { restoredCount: 0, restoredSettlementCount: 1 },
+      data: { restoredCount: 0, restoredSettlementCount: 1, voidedOrphanedSettlementCount: 0 },
     });
     expect(await netsOf(groupId, owner.id)).toEqual({ [owner.id]: 20_000, [bharat.id]: -20_000 });
 
@@ -263,6 +268,7 @@ describe('Batch 3 PostgreSQL Archive, Restore, Clear & Guard compliance (§6.9, 
     const restoreAllBlocked = await testRepos.expenses.unarchiveAllExpenses({
       groupId,
       actorUserId: owner.id,
+      now: NOW,
       requestId: uuid(),
     });
     expect(restoreAllBlocked).toMatchObject({ ok: false, code: 'FORMER_MEMBER_AFFECTED' });
@@ -431,4 +437,525 @@ describe('Batch 3 PostgreSQL Archive, Restore, Clear & Guard compliance (§6.9, 
       { numRuns: 8 },
     );
   }, 30_000);
+
+  it('prevents orphaned archived settlements from re-entering active balances across individual restore, S2, Clear All, and Restore All', async () => {
+    const { groupId, owner, members } = await seedGroupWithMembers(['Asha', 'Bharat']);
+    const bharat = members[1]!;
+
+    // 1. Create E1 (₹1,000 equal -> Asha +₹500, Bharat -₹500)
+    const e1 = await testRepos.expenses.createExpense({
+      groupId,
+      actorUserId: owner.id,
+      payerUserId: owner.id,
+      amountPaise: 100_000,
+      expenseDate: '2026-12-15',
+      category: 'FOOD_AND_DRINKS',
+      description: 'E1 Dinner',
+      splitMethod: 'EQUAL',
+      splits: buildEqualSplits(100_000, [owner.id, bharat.id]),
+      requestId: uuid(),
+    });
+    if (!e1.ok) throw new Error('e1 failed');
+    expect(await netsOf(groupId, owner.id)).toEqual({ [owner.id]: 50_000, [bharat.id]: -50_000 });
+
+    // 2. Create S1 (Bharat -> Asha ₹500) -> nets return to ₹0
+    const s1 = await testRepos.settlements.createSettlement({
+      groupId,
+      actorUserId: bharat.id,
+      fromUserId: bharat.id,
+      toUserId: owner.id,
+      amountPaise: 50_000,
+      settledOn: '2026-12-15',
+      note: 'S1 original',
+      idempotencyKey: uuid(),
+      confirmDuplicate: false,
+      now: NOW,
+      requestId: uuid(),
+    });
+    if (!s1.ok) throw new Error('s1 failed');
+    expect(await netsOf(groupId, owner.id)).toEqual({ [owner.id]: 0, [bharat.id]: 0 });
+
+    // 3. Archive all (archives E1 and S1 together)
+    const arch = await testRepos.expenses.archiveAllExpenses({
+      groupId,
+      actorUserId: owner.id,
+      now: NOW,
+      requestId: uuid(),
+    });
+    expect(arch).toEqual({ ok: true, data: { archivedCount: 1, archivedSettlementCount: 1 } });
+    expect(await netsOf(groupId, owner.id)).toEqual({ [owner.id]: 0, [bharat.id]: 0 });
+
+    // 4. Individually restore E1, leaving S1 archived -> nets +₹500 / -₹500
+    const restoreOne = await testRepos.expenses.unarchiveExpense({
+      groupId,
+      expenseId: e1.data.id,
+      actorUserId: owner.id,
+      requestId: uuid(),
+    });
+    expect(restoreOne.ok).toBe(true);
+    expect(await netsOf(groupId, owner.id)).toEqual({ [owner.id]: 50_000, [bharat.id]: -50_000 });
+
+    // 5. Create new settlement S2 against E1 -> nets return to ₹0 while S1 stays archived
+    const s2 = await testRepos.settlements.createSettlement({
+      groupId,
+      actorUserId: bharat.id,
+      fromUserId: bharat.id,
+      toUserId: owner.id,
+      amountPaise: 50_000,
+      settledOn: '2026-12-15',
+      note: 'S2 replacement',
+      idempotencyKey: uuid(),
+      confirmDuplicate: false,
+      now: NOW,
+      requestId: uuid(),
+    });
+    if (!s2.ok) throw new Error('s2 failed');
+    expect(await netsOf(groupId, owner.id)).toEqual({ [owner.id]: 0, [bharat.id]: 0 });
+
+    // 6. Clear All must explicitly account for archived settlement S1 even with 0 archived expenses
+    const clearRefused = await testRepos.expenses.clearAllExpenses({
+      groupId,
+      actorUserId: owner.id,
+      expected: { activeExpenses: 1, liveSettlements: 1 },
+      now: NOW,
+      requestId: uuid(),
+    });
+    expect(clearRefused).toMatchObject({ ok: false, code: 'VALIDATION_FAILED' });
+    expect(await netsOf(groupId, owner.id)).toEqual({ [owner.id]: 0, [bharat.id]: 0 });
+    const e1RowAfterRefusal = await prisma.expense.findUnique({ where: { id: e1.data.id } });
+    const s2RowAfterRefusal = await prisma.settlement.findUnique({ where: { id: s2.data.id } });
+    expect(e1RowAfterRefusal?.deletedAt).toBeNull();
+    expect(s2RowAfterRefusal?.voidedAt).toBeNull();
+
+    // 7. Restore All detects S1 is orphaned (E1 already settled by S2) and safely voids S1
+    const restoreAll = await testRepos.expenses.unarchiveAllExpenses({
+      groupId,
+      actorUserId: owner.id,
+      now: NOW,
+      requestId: uuid(),
+    });
+    expect(restoreAll).toEqual({
+      ok: true,
+      data: {
+        restoredCount: 0,
+        restoredSettlementCount: 0,
+        voidedOrphanedSettlementCount: 1,
+      },
+    });
+    expect(await netsOf(groupId, owner.id)).toEqual({ [owner.id]: 0, [bharat.id]: 0 });
+
+    // Verify S1 history preserves void metadata and SETTLEMENT_VOIDED audit record
+    const s1Row = await prisma.settlement.findUnique({ where: { id: s1.data.id } });
+    expect(s1Row?.archivedAt).toBeNull();
+    expect(s1Row?.voidedAt).not.toBeNull();
+    expect(s1Row?.voidReason).toContain('Voided automatically on restore');
+
+    const settlementsView = await testRepos.settlements.listSettlements(groupId, owner.id);
+    expect(settlementsView.ok).toBe(true);
+    if (settlementsView.ok) {
+      const s1Entry = settlementsView.data.find((item) => item.id === s1.data.id);
+      const s2Entry = settlementsView.data.find((item) => item.id === s2.data.id);
+      expect(s1Entry?.voidedAt).not.toBeNull();
+      expect(s2Entry?.voidedAt).toBeNull();
+    }
+
+    const audits = await prisma.auditEvent.findMany({
+      where: { groupId, entityId: s1.data.id, action: 'SETTLEMENT_VOIDED' },
+    });
+    expect(audits).toHaveLength(1);
+
+    // Repeating Restore All is safely refused with nothing left archived
+    const repeatRestore = await testRepos.expenses.unarchiveAllExpenses({
+      groupId,
+      actorUserId: owner.id,
+      now: NOW,
+      requestId: uuid(),
+    });
+    expect(repeatRestore).toMatchObject({ ok: false, code: 'VALIDATION_FAILED' });
+    expect(await netsOf(groupId, owner.id)).toEqual({ [owner.id]: 0, [bharat.id]: 0 });
+
+    // Clear All succeeds cleanly once S1 orphan is resolved
+    const clearOk = await testRepos.expenses.clearAllExpenses({
+      groupId,
+      actorUserId: owner.id,
+      expected: { activeExpenses: 1, liveSettlements: 1 },
+      now: NOW,
+      requestId: uuid(),
+    });
+    expect(clearOk).toMatchObject({
+      ok: true,
+      data: { clearedCount: 1, voidedSettlementCount: 1 },
+    });
+    expect(await netsOf(groupId, owner.id)).toEqual({ [owner.id]: 0, [bharat.id]: 0 });
+
+    // Repeating Clear All fails cleanly without side effects
+    const repeatClear = await testRepos.expenses.clearAllExpenses({
+      groupId,
+      actorUserId: owner.id,
+      expected: { activeExpenses: 0, liveSettlements: 0 },
+      now: NOW,
+      requestId: uuid(),
+    });
+    expect(repeatClear).toMatchObject({ ok: false, code: 'VALIDATION_FAILED' });
+  });
+
+  it('handles individual restore + Clear All, deleted E1 orphaned settlements, and multi-expense partial context', async () => {
+    // Subcase A: Individual restore E1 -> Clear All refused -> Restore All recovers S1 against live unpaid E1 -> Clear All succeeds
+    {
+      const { groupId, owner, members } = await seedGroupWithMembers(['Asha', 'Bharat']);
+      const bharat = members[1]!;
+      const e1 = await testRepos.expenses.createExpense({
+        groupId,
+        actorUserId: owner.id,
+        payerUserId: owner.id,
+        amountPaise: 100_000,
+        expenseDate: '2026-12-15',
+        category: 'OTHER',
+        description: 'Live backed',
+        splitMethod: 'EQUAL',
+        splits: buildEqualSplits(100_000, [owner.id, bharat.id]),
+        requestId: uuid(),
+      });
+      if (!e1.ok) throw new Error('e1');
+      await testRepos.settlements.createSettlement({
+        groupId,
+        actorUserId: bharat.id,
+        fromUserId: bharat.id,
+        toUserId: owner.id,
+        amountPaise: 50_000,
+        settledOn: '2026-12-15',
+        note: null,
+        idempotencyKey: uuid(),
+        confirmDuplicate: false,
+        now: NOW,
+        requestId: uuid(),
+      });
+      await testRepos.expenses.archiveAllExpenses({
+        groupId,
+        actorUserId: owner.id,
+        now: NOW,
+        requestId: uuid(),
+      });
+      await testRepos.expenses.unarchiveExpense({
+        groupId,
+        expenseId: e1.data.id,
+        actorUserId: owner.id,
+        requestId: uuid(),
+      });
+
+      const clearBlocked = await testRepos.expenses.clearAllExpenses({
+        groupId,
+        actorUserId: owner.id,
+        expected: { activeExpenses: 1, liveSettlements: 0 },
+        now: NOW,
+        requestId: uuid(),
+      });
+      expect(clearBlocked).toMatchObject({ ok: false, code: 'VALIDATION_FAILED' });
+
+      const restoredS1 = await testRepos.expenses.unarchiveAllExpenses({
+        groupId,
+        actorUserId: owner.id,
+        now: NOW,
+        requestId: uuid(),
+      });
+      expect(restoredS1).toEqual({
+        ok: true,
+        data: { restoredCount: 0, restoredSettlementCount: 1, voidedOrphanedSettlementCount: 0 },
+      });
+      expect(await netsOf(groupId, owner.id)).toEqual({ [owner.id]: 0, [bharat.id]: 0 });
+    }
+
+    // Subcase B: Deleted E1 leaves S1 orphaned (0 live, 0 archived expenses) -> Reset refused & Restore All voids S1
+    {
+      const { groupId, owner, members } = await seedGroupWithMembers(['Asha', 'Bharat']);
+      const bharat = members[1]!;
+      const e1 = await testRepos.expenses.createExpense({
+        groupId,
+        actorUserId: owner.id,
+        payerUserId: owner.id,
+        amountPaise: 100_000,
+        expenseDate: '2026-12-15',
+        category: 'OTHER',
+        description: 'To delete',
+        splitMethod: 'EQUAL',
+        splits: buildEqualSplits(100_000, [owner.id, bharat.id]),
+        requestId: uuid(),
+      });
+      if (!e1.ok) throw new Error('e1');
+      const s1 = await testRepos.settlements.createSettlement({
+        groupId,
+        actorUserId: bharat.id,
+        fromUserId: bharat.id,
+        toUserId: owner.id,
+        amountPaise: 50_000,
+        settledOn: '2026-12-15',
+        note: null,
+        idempotencyKey: uuid(),
+        confirmDuplicate: false,
+        now: NOW,
+        requestId: uuid(),
+      });
+      if (!s1.ok) throw new Error('s1');
+      await testRepos.expenses.archiveAllExpenses({
+        groupId,
+        actorUserId: owner.id,
+        now: NOW,
+        requestId: uuid(),
+      });
+      await testRepos.expenses.unarchiveExpense({
+        groupId,
+        expenseId: e1.data.id,
+        actorUserId: owner.id,
+        requestId: uuid(),
+      });
+      const del = await testRepos.expenses.deleteExpense({
+        groupId,
+        expenseId: e1.data.id,
+        expectedVersion: 3,
+        actorUserId: owner.id,
+        now: NOW,
+        requestId: uuid(),
+      });
+      expect(del.ok).toBe(true);
+      expect(await netsOf(groupId, owner.id)).toEqual({ [owner.id]: 0, [bharat.id]: 0 });
+
+      // Concurrent Restore All: one voids S1 cleanly, one fails VALIDATION_FAILED; nets stay ₹0
+      const [r1, r2] = await Promise.all([
+        testRepos.expenses.unarchiveAllExpenses({
+          groupId,
+          actorUserId: owner.id,
+          now: NOW,
+          requestId: uuid(),
+        }),
+        testRepos.expenses.unarchiveAllExpenses({
+          groupId,
+          actorUserId: owner.id,
+          now: NOW,
+          requestId: uuid(),
+        }),
+      ]);
+      const successes = [r1, r2].filter((r) => r.ok);
+      const failures = [r1, r2].filter((r) => !r.ok);
+      expect(successes).toHaveLength(1);
+      expect(failures).toHaveLength(1);
+      expect(successes[0]).toEqual({
+        ok: true,
+        data: {
+          restoredCount: 0,
+          restoredSettlementCount: 0,
+          voidedOrphanedSettlementCount: 1,
+        },
+      });
+      expect(await netsOf(groupId, owner.id)).toEqual({ [owner.id]: 0, [bharat.id]: 0 });
+      const voidAudits = await prisma.auditEvent.findMany({
+        where: { groupId, entityId: s1.data.id, action: 'SETTLEMENT_VOIDED' },
+      });
+      expect(voidAudits).toHaveLength(1);
+    }
+
+    // Subcase C: Multi-expense archive (E1 + E2 + S_full), restore E1 + settle E1 -> Clear refused, Restore All keeps E2 debt intact and voids S_full
+    {
+      const { groupId, owner, members } = await seedGroupWithMembers(['Asha', 'Bharat']);
+      const bharat = members[1]!;
+      const e1 = await testRepos.expenses.createExpense({
+        groupId,
+        actorUserId: owner.id,
+        payerUserId: owner.id,
+        amountPaise: 100_000,
+        expenseDate: '2026-12-15',
+        category: 'OTHER',
+        description: 'E1',
+        splitMethod: 'EQUAL',
+        splits: buildEqualSplits(100_000, [owner.id, bharat.id]),
+        requestId: uuid(),
+      });
+      const e2 = await testRepos.expenses.createExpense({
+        groupId,
+        actorUserId: owner.id,
+        payerUserId: owner.id,
+        amountPaise: 100_000,
+        expenseDate: '2026-12-15',
+        category: 'OTHER',
+        description: 'E2',
+        splitMethod: 'EQUAL',
+        splits: buildEqualSplits(100_000, [owner.id, bharat.id]),
+        requestId: uuid(),
+      });
+      if (!e1.ok || !e2.ok) throw new Error('expenses');
+      await testRepos.settlements.createSettlement({
+        groupId,
+        actorUserId: bharat.id,
+        fromUserId: bharat.id,
+        toUserId: owner.id,
+        amountPaise: 100_000,
+        settledOn: '2026-12-15',
+        note: 'Full S_full',
+        idempotencyKey: uuid(),
+        confirmDuplicate: false,
+        now: NOW,
+        requestId: uuid(),
+      });
+      await testRepos.expenses.archiveAllExpenses({
+        groupId,
+        actorUserId: owner.id,
+        now: NOW,
+        requestId: uuid(),
+      });
+      await testRepos.expenses.unarchiveExpense({
+        groupId,
+        expenseId: e1.data.id,
+        actorUserId: owner.id,
+        requestId: uuid(),
+      });
+      await testRepos.settlements.createSettlement({
+        groupId,
+        actorUserId: bharat.id,
+        fromUserId: bharat.id,
+        toUserId: owner.id,
+        amountPaise: 50_000,
+        settledOn: '2026-12-15',
+        note: 'S2 for E1',
+        idempotencyKey: uuid(),
+        confirmDuplicate: false,
+        now: NOW,
+        requestId: uuid(),
+      });
+
+      // Archived E2 (₹500) cannot back archived S_full (₹1,000), so Clear All is refused
+      const clearBlocked = await testRepos.expenses.clearAllExpenses({
+        groupId,
+        actorUserId: owner.id,
+        expected: { activeExpenses: 1, liveSettlements: 1 },
+        now: NOW,
+        requestId: uuid(),
+      });
+      expect(clearBlocked).toMatchObject({ ok: false, code: 'VALIDATION_FAILED' });
+
+      // Restore All restores E2 and voids over-sized S_full -> remaining debt is exactly E2 (+₹500 / -₹500)
+      const restoreRes = await testRepos.expenses.unarchiveAllExpenses({
+        groupId,
+        actorUserId: owner.id,
+        now: NOW,
+        requestId: uuid(),
+      });
+      expect(restoreRes).toEqual({
+        ok: true,
+        data: {
+          restoredCount: 1,
+          restoredSettlementCount: 0,
+          voidedOrphanedSettlementCount: 1,
+        },
+      });
+      expect(await netsOf(groupId, owner.id)).toEqual({ [owner.id]: 50_000, [bharat.id]: -50_000 });
+    }
+
+    // Subcase D: Reset-settlements blocked when active=0, archivedExpenses=0, archivedSettlements=1, liveSettlements=1; concurrent Clear All safe once resolved
+    {
+      const { groupId, owner, members } = await seedGroupWithMembers(['Asha', 'Bharat']);
+      const bharat = members[1]!;
+      const e1 = await testRepos.expenses.createExpense({
+        groupId,
+        actorUserId: owner.id,
+        payerUserId: owner.id,
+        amountPaise: 100_000,
+        expenseDate: '2026-12-15',
+        category: 'OTHER',
+        description: 'E1 reset test',
+        splitMethod: 'EQUAL',
+        splits: buildEqualSplits(100_000, [owner.id, bharat.id]),
+        requestId: uuid(),
+      });
+      if (!e1.ok) throw new Error('e1');
+      await testRepos.settlements.createSettlement({
+        groupId,
+        actorUserId: bharat.id,
+        fromUserId: bharat.id,
+        toUserId: owner.id,
+        amountPaise: 25_000,
+        settledOn: '2026-12-15',
+        note: 'S_archived',
+        idempotencyKey: uuid(),
+        confirmDuplicate: false,
+        now: NOW,
+        requestId: uuid(),
+      });
+      await testRepos.expenses.archiveAllExpenses({
+        groupId,
+        actorUserId: owner.id,
+        now: NOW,
+        requestId: uuid(),
+      });
+      await testRepos.expenses.unarchiveExpense({
+        groupId,
+        expenseId: e1.data.id,
+        actorUserId: owner.id,
+        requestId: uuid(),
+      });
+      await testRepos.settlements.createSettlement({
+        groupId,
+        actorUserId: bharat.id,
+        fromUserId: bharat.id,
+        toUserId: owner.id,
+        amountPaise: 50_000,
+        settledOn: '2026-12-15',
+        note: 'S_live',
+        idempotencyKey: uuid(),
+        confirmDuplicate: false,
+        now: NOW,
+        requestId: uuid(),
+      });
+      const del2 = await testRepos.expenses.deleteExpense({
+        groupId,
+        expenseId: e1.data.id,
+        expectedVersion: 3,
+        actorUserId: owner.id,
+        now: NOW,
+        requestId: uuid(),
+      });
+      expect(del2.ok).toBe(true);
+
+      // active=0, archivedExpenses=0, archivedSettlements=1, liveSettlements=1 -> Reset refused!
+      const resetBlocked = await testRepos.expenses.clearAllExpenses({
+        groupId,
+        actorUserId: owner.id,
+        expected: { activeExpenses: 0, liveSettlements: 1 },
+        now: NOW,
+        requestId: uuid(),
+      });
+      expect(resetBlocked).toMatchObject({ ok: false, code: 'VALIDATION_FAILED' });
+
+      // Restore All voids orphaned S_archived cleanly
+      const restoreRes = await testRepos.expenses.unarchiveAllExpenses({
+        groupId,
+        actorUserId: owner.id,
+        now: NOW,
+        requestId: uuid(),
+      });
+      expect(restoreRes).toEqual({
+        ok: true,
+        data: { restoredCount: 0, restoredSettlementCount: 0, voidedOrphanedSettlementCount: 1 },
+      });
+
+      // Concurrent Reset Settlements via Clear All: 1 succeeds, 1 rejects cleanly, nets return to ₹0
+      const [c1, c2] = await Promise.all([
+        testRepos.expenses.clearAllExpenses({
+          groupId,
+          actorUserId: owner.id,
+          expected: { activeExpenses: 0, liveSettlements: 1 },
+          now: NOW,
+          requestId: uuid(),
+        }),
+        testRepos.expenses.clearAllExpenses({
+          groupId,
+          actorUserId: owner.id,
+          expected: { activeExpenses: 0, liveSettlements: 1 },
+          now: NOW,
+          requestId: uuid(),
+        }),
+      ]);
+      expect([c1, c2].filter((r) => r.ok)).toHaveLength(1);
+      expect([c1, c2].filter((r) => !r.ok)).toHaveLength(1);
+      expect(await netsOf(groupId, owner.id)).toEqual({ [owner.id]: 0, [bharat.id]: 0 });
+    }
+  });
 });

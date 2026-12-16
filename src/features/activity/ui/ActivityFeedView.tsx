@@ -96,10 +96,20 @@ function describeActivity(item: SerializedActivityItem, currentUserId: string): 
       const expCount = typeof after.restoredCount === 'number' ? after.restoredCount : 0;
       const setCount =
         typeof after.restoredSettlementCount === 'number' ? after.restoredSettlementCount : 0;
+      const voidedCount =
+        typeof after.voidedOrphanedSettlementCount === 'number'
+          ? after.voidedOrphanedSettlementCount
+          : 0;
       const parts: string[] = [];
       if (expCount > 0) parts.push(`${expCount} ${expCount === 1 ? 'expense' : 'expenses'}`);
       if (setCount > 0) parts.push(`${setCount} ${setCount === 1 ? 'settlement' : 'settlements'}`);
-      return `${actor} restored ${parts.length > 0 ? parts.join(' and ') : 'archived records'}`;
+      const restoredPhrase =
+        parts.length > 0 ? `${actor} restored ${parts.join(' and ')}` : `${actor} reviewed archived records`;
+      return voidedCount > 0
+        ? `${restoredPhrase} and voided ${voidedCount} orphaned ${
+            voidedCount === 1 ? 'settlement' : 'settlements'
+          }`
+        : restoredPhrase;
     }
     case 'SETTLEMENT_CREATED': {
       const fromId = typeof after.fromUserId === 'string' ? after.fromUserId : '';

@@ -338,11 +338,12 @@ describe('PostgreSQL concurrency locks, idempotency, audit trail, and Batch 1 se
     const restored = await testRepos.expenses.unarchiveAllExpenses({
       groupId,
       actorUserId: owner.id,
+      now,
       requestId: uuid(),
     });
     expect(restored).toMatchObject({
       ok: true,
-      data: { restoredCount: 1, restoredSettlementCount: 1 },
+      data: { restoredCount: 1, restoredSettlementCount: 1, voidedOrphanedSettlementCount: 0 },
     });
     expect(await netsOf(groupId, owner.id)).toEqual({ [owner.id]: 0, [bharat.id]: 0 });
   });

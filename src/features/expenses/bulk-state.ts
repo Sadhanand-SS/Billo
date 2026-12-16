@@ -7,6 +7,7 @@ export type ExpensesBulkViewState = {
   hasGroupSettlements: boolean;
   hasAnyArchived: boolean;
   resetBlockedByArchived: boolean;
+  clearBlockedByOrphanedArchivedSettlements: boolean;
   clearAllBlockedByUnsettled: boolean;
   canResetOrphanedSettlements: boolean;
 };
@@ -24,14 +25,14 @@ export function computeExpensesBulkState(params: {
   hasUnsettledBalances: boolean;
 }): ExpensesBulkViewState {
   const archivedSettlementCount = params.archivedSettlementCount ?? 0;
-  const resetBlockedByArchived =
-    params.unfilteredActiveCount === 0 && params.unfilteredArchivedCount > 0;
+  const hasAnyArchived = params.unfilteredArchivedCount > 0 || archivedSettlementCount > 0;
+  const resetBlockedByArchived = params.unfilteredActiveCount === 0 && hasAnyArchived;
+  const clearBlockedByOrphanedArchivedSettlements =
+    params.unfilteredArchivedCount === 0 && archivedSettlementCount > 0;
   const clearAllBlockedByUnsettled =
     params.unfilteredActiveCount > 0 && params.hasUnsettledBalances;
   const canResetOrphanedSettlements =
-    params.unfilteredActiveCount === 0 &&
-    params.unfilteredArchivedCount === 0 &&
-    params.liveSettlementCount > 0;
+    params.unfilteredActiveCount === 0 && !hasAnyArchived && params.liveSettlementCount > 0;
 
   return {
     groupActiveCount: params.unfilteredActiveCount,
@@ -40,8 +41,9 @@ export function computeExpensesBulkState(params: {
     archivedSettlementCount,
     liveSettlementCount: params.liveSettlementCount,
     hasGroupSettlements: params.liveSettlementCount > 0,
-    hasAnyArchived: params.unfilteredArchivedCount > 0 || archivedSettlementCount > 0,
+    hasAnyArchived,
     resetBlockedByArchived,
+    clearBlockedByOrphanedArchivedSettlements,
     clearAllBlockedByUnsettled,
     canResetOrphanedSettlements,
   };

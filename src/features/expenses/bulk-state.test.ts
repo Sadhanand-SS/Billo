@@ -22,6 +22,7 @@ describe('expenses bulk-action state and clearAll schema (RC-02 step 2, RC-03, R
       hasGroupSettlements: true,
       hasAnyArchived: true,
       resetBlockedByArchived: false,
+      clearBlockedByOrphanedArchivedSettlements: false,
       clearAllBlockedByUnsettled: false,
       canResetOrphanedSettlements: false,
     });
@@ -60,8 +61,27 @@ describe('expenses bulk-action state and clearAll schema (RC-02 step 2, RC-03, R
         archivedSettlementCount: 2,
         liveSettlementCount: 0,
         hasUnsettledBalances: false,
-      }).hasAnyArchived,
-    ).toBe(true);
+      }),
+    ).toMatchObject({
+      hasAnyArchived: true,
+      resetBlockedByArchived: true,
+      clearBlockedByOrphanedArchivedSettlements: true,
+      canResetOrphanedSettlements: false,
+    });
+
+    expect(
+      computeExpensesBulkState({
+        unfilteredActiveCount: 1,
+        unfilteredTotalPaise: 100_000,
+        unfilteredArchivedCount: 0,
+        archivedSettlementCount: 1,
+        liveSettlementCount: 1,
+        hasUnsettledBalances: false,
+      }),
+    ).toMatchObject({
+      clearBlockedByOrphanedArchivedSettlements: true,
+      hasAnyArchived: true,
+    });
   });
 
   it('validates expected counts on clearAllExpensesSchema', () => {

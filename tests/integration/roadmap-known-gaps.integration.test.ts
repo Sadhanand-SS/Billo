@@ -242,6 +242,7 @@ describe('Review findings regression & target specs (Batch 3 fixed, Batch 4 pend
       const restored = await testRepos.expenses.unarchiveAllExpenses({
         groupId,
         actorUserId: ownerId,
+        now: NOW,
         requestId: uuid(),
       });
       if (!restored.ok) throw new Error(`Setup unarchiveAllExpenses failed: ${restored.message}`);

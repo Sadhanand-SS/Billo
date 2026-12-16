@@ -767,14 +767,18 @@ describe('DR-010 Invite-only registration, RC-14 auth endpoint closure, and conc
       expect(await db.user.count()).toBe(1);
     });
 
-    // 3. Failure & timeout rollback cleanly release pg_advisory_xact_lock without creating multiple users
+    // 3. Failure & timeout rollback cleanly release pg_try_advisory_xact_lock without creating multiple users
     await withIsolatedDb(async (db) => {
       const base = buildUseCasesForClient(db, { bootstrapLockTimeoutMs: 400 });
-      let failOnce = true;
+      let signalFlakyLocked!: () => void;
+      const flakyEntered = new Promise<void>((r) => {
+        signalFlakyLocked = r;
+      });
       const flakyAuthProvider = wrapAuthProvider(base.authProvider, {
         async signUpWithEmail(input) {
-          if (failOnce) {
-            failOnce = false;
+          if (input.email === 'flaky@billo.test') {
+            signalFlakyLocked();
+            await new Promise((r) => setTimeout(r, 120));
             throw new Error('simulated transient signup failure');
           }
           return base.authProvider.signUpWithEmail(input);
@@ -797,6 +801,7 @@ describe('DR-010 Invite-only registration, RC-14 auth endpoint closure, and conc
         clientIp: '198.51.100.20',
         headers: new Headers(),
       });
+      await flakyEntered;
       const recoveredPromise = flakyRegister({
         name: 'Recovered Owner',
         email: 'recovered@billo.test',
@@ -805,8 +810,18 @@ describe('DR-010 Invite-only registration, RC-14 auth endpoint closure, and conc
         headers: new Headers(),
       });
 
-      await expect(failedPromise).rejects.toThrow('simulated transient signup failure');
-      expect(await recoveredPromise).toMatchObject({ ok: true });
+      const [failedOutcome, recoveredOutcome] = await Promise.allSettled([
+        failedPromise,
+        recoveredPromise,
+      ]);
+      expect(failedOutcome.status).toBe('rejected');
+      if (failedOutcome.status === 'rejected') {
+        expect(String(failedOutcome.reason)).toContain('simulated transient signup failure');
+      }
+      expect(recoveredOutcome.status).toBe('fulfilled');
+      if (recoveredOutcome.status === 'fulfilled') {
+        expect(recoveredOutcome.value).toMatchObject({ ok: true });
+      }
       expect(await db.user.count()).toBe(1);
 
       // Timeout inside lock on already-populated DB rolls back without releasing a 2nd account

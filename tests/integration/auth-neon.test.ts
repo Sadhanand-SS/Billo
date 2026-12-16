@@ -11,6 +11,7 @@ import {
   PrismaPasswordResetRepository,
 } from '@/infrastructure/auth/better-auth-adapter';
 import { PostgresRateLimiter } from '@/infrastructure/auth/rate-limiter';
+import { PostgresRegistrationGate } from '@/infrastructure/auth/registration-gate';
 import { NodeTokenCrypto } from '@/infrastructure/crypto/node-crypto';
 import { prisma } from '@/infrastructure/db/prisma';
 import { SystemClock, UuidGenerator } from '@/infrastructure/logging/json-logger';
@@ -27,6 +28,7 @@ describe.skipIf(!runIntegration)('PostgreSQL Auth integration', () => {
   const passwordResetRepo = new PrismaPasswordResetRepository();
   const passwordHasher = new BetterAuthPasswordHasher();
   const rateLimiter = new PostgresRateLimiter();
+  const registrationGate = new PostgresRegistrationGate();
   const tokenCrypto = new NodeTokenCrypto();
   const clock = new SystemClock();
   const ids = new UuidGenerator();
@@ -35,6 +37,8 @@ describe.skipIf(!runIntegration)('PostgreSQL Auth integration', () => {
   const registerUser = createRegisterUserUseCase({
     authProvider,
     rateLimiter,
+    registrationGate,
+    tokenCrypto,
     clock,
     ids,
     logger: silentLogger,
@@ -47,13 +51,26 @@ describe.skipIf(!runIntegration)('PostgreSQL Auth integration', () => {
     logger: silentLogger,
   });
 
+  let ephemeralInviterId: string | null = null;
+  let ephemeralGroupId: string | null = null;
+  let ephemeralInviteId: string | null = null;
+
   afterAll(async () => {
+    if (ephemeralInviteId) {
+      await prisma.invitation.deleteMany({ where: { id: ephemeralInviteId } });
+    }
+    if (ephemeralGroupId) {
+      await prisma.expenseGroup.deleteMany({ where: { id: ephemeralGroupId } });
+    }
     for (const userId of createdUserIds) {
       await prisma.session.deleteMany({ where: { userId } });
       await prisma.account.deleteMany({ where: { userId } });
       await prisma.verification.deleteMany({ where: { identifier: `billo-reset:${userId}` } });
       await prisma.userPreference.deleteMany({ where: { userId } });
       await prisma.user.deleteMany({ where: { id: userId } });
+    }
+    if (ephemeralInviterId) {
+      await prisma.user.deleteMany({ where: { id: ephemeralInviterId } });
     }
     await prisma.billoRateLimit.deleteMany({
       where: {
@@ -77,11 +94,41 @@ describe.skipIf(!runIntegration)('PostgreSQL Auth integration', () => {
   });
 
   it('registers, hashes password, rejects duplicate email, signs in, resets password, and enforces rate limit', async () => {
-    // 1. Register valid user
+    // Seed an open invitation (when other integration tests already populated users, DR-010 requires an invite)
+    const inviterId = crypto.randomUUID();
+    const groupId = crypto.randomUUID();
+    const rawInvite = tokenCrypto.generateOpaqueToken();
+    const tokenHash = tokenCrypto.sha256Hex(rawInvite);
+    await prisma.user.create({
+      data: {
+        id: inviterId,
+        name: 'AuthTest Inviter',
+        email: `inviter-${uniqueSuffix}@example.com`,
+        emailVerified: true,
+      },
+    });
+    ephemeralInviterId = inviterId;
+    await prisma.expenseGroup.create({
+      data: { id: groupId, name: 'AuthTest Group', createdBy: inviterId },
+    });
+    ephemeralGroupId = groupId;
+    const invRow = await prisma.invitation.create({
+      data: {
+        groupId,
+        tokenHash,
+        createdBy: inviterId,
+        expiresAt: new Date(Date.now() + 86_400_000),
+        maxUses: 1,
+      },
+    });
+    ephemeralInviteId = invRow.id;
+
+    // 1. Register valid user via invitation token
     const reg = await registerUser({
       name: 'Test Friend',
       email: testEmail,
       password: 'valid-password-123',
+      inviteToken: rawInvite,
       clientIp: testIp,
       headers: new Headers(),
     });
@@ -101,6 +148,7 @@ describe.skipIf(!runIntegration)('PostgreSQL Auth integration', () => {
       name: 'Duplicate',
       email: testEmail.toUpperCase(),
       password: 'another-password-123',
+      inviteToken: rawInvite,
       clientIp: testIp,
       headers: new Headers(),
     });

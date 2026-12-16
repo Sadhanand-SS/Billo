@@ -16,18 +16,21 @@ import ErrorOutlineRoundedIcon from '@mui/icons-material/ErrorOutlineRounded';
 import VisibilityOffRoundedIcon from '@mui/icons-material/VisibilityOffRounded';
 import VisibilityRoundedIcon from '@mui/icons-material/VisibilityRounded';
 import { MIN_PASSWORD_LENGTH } from '@/domain/auth/password-policy';
+import { safeNextPath } from '@/domain/auth/safe-next-path';
 import { signUpAction } from '@/features/auth/actions';
 import { signUpSchema } from '@/features/auth/schemas';
 import { billoVars } from '@/theme/mui/theme';
 
-function safeNextPath(raw: string | undefined): string {
-  if (!raw || !raw.startsWith('/') || raw.startsWith('//')) {
-    return '/dashboard';
-  }
-  return raw;
-}
-
-export function SignUpForm({ nextPath }: { nextPath?: string }) {
+export function SignUpForm({
+  nextPath,
+  registrationMode = 'INVITE_REQUIRED',
+  inviteToken,
+}: {
+  nextPath?: string;
+  registrationMode?: 'BOOTSTRAP' | 'INVITED' | 'INVITE_REQUIRED';
+  inviteToken?: string | null;
+}) {
+  const safeNext = safeNextPath(nextPath);
   const router = useRouter();
   const [name, setName] = React.useState('');
   const [email, setEmail] = React.useState('');
@@ -37,12 +40,53 @@ export function SignUpForm({ nextPath }: { nextPath?: string }) {
   const [formError, setFormError] = React.useState<string | null>(null);
   const [submitting, setSubmitting] = React.useState(false);
 
+  if (registrationMode === 'INVITE_REQUIRED') {
+    return (
+      <Stack spacing={2.5}>
+        <Box>
+          <Typography variant="h1" component="h1" sx={{ color: billoVars.brand.ink }}>
+            Invite-only access
+          </Typography>
+          <Typography variant="body2" sx={{ color: billoVars.brand.muted, mt: 0.75 }}>
+            Billo is private for friends. You need a valid group invitation link to create a new
+            account.
+          </Typography>
+        </Box>
+
+        <Alert severity="info">
+          Ask a group member to send you an invite link, or sign in if you already have an account.
+        </Alert>
+
+        <Button
+          component={Link}
+          href="/sign-in"
+          variant="contained"
+          size="large"
+          fullWidth
+          sx={{
+            minHeight: 48,
+            bgcolor: billoVars.brand.accent,
+            color: billoVars.color.primary.on,
+          }}
+        >
+          Go to sign in
+        </Button>
+      </Stack>
+    );
+  }
+
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setFormError(null);
     setFieldErrors({});
 
-    const parsed = signUpSchema.safeParse({ name, email, password });
+    const parsed = signUpSchema.safeParse({
+      name,
+      email,
+      password,
+      inviteToken: inviteToken ?? undefined,
+      nextPath: safeNext,
+    });
     if (!parsed.success) {
       const nextErrors: Record<string, string> = {};
       for (const issue of parsed.error.issues) {
@@ -65,7 +109,7 @@ export function SignUpForm({ nextPath }: { nextPath?: string }) {
         }
         return;
       }
-      router.replace(safeNextPath(nextPath));
+      router.replace(safeNext);
       router.refresh();
     } finally {
       setSubmitting(false);
@@ -80,7 +124,9 @@ export function SignUpForm({ nextPath }: { nextPath?: string }) {
             Create account
           </Typography>
           <Typography variant="body2" sx={{ color: billoVars.brand.muted, mt: 0.5 }}>
-            Set up your Billo account with your name, email, and a strong password.
+            {registrationMode === 'BOOTSTRAP'
+              ? 'Create the first Billo account. Future accounts will require an invitation link.'
+              : 'Set up your Billo account with your name, email, and a strong password.'}
           </Typography>
         </Box>
 
@@ -188,7 +234,11 @@ export function SignUpForm({ nextPath }: { nextPath?: string }) {
           Already have an account?{' '}
           <Typography
             component={Link}
-            href={nextPath ? `/sign-in?next=${encodeURIComponent(nextPath)}` : '/sign-in'}
+            href={
+              safeNext !== '/dashboard'
+                ? `/sign-in?next=${encodeURIComponent(safeNext)}`
+                : '/sign-in'
+            }
             variant="body2"
             sx={{
               color: billoVars.brand.accent,

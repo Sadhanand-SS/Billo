@@ -15,16 +15,10 @@ import Typography from '@mui/material/Typography';
 import ErrorOutlineRoundedIcon from '@mui/icons-material/ErrorOutlineRounded';
 import VisibilityOffRoundedIcon from '@mui/icons-material/VisibilityOffRounded';
 import VisibilityRoundedIcon from '@mui/icons-material/VisibilityRounded';
+import { safeNextPath } from '@/domain/auth/safe-next-path';
 import { signInAction } from '@/features/auth/actions';
 import { signInSchema } from '@/features/auth/schemas';
 import { billoVars } from '@/theme/mui/theme';
-
-function safeNextPath(raw: string | undefined): string {
-  if (!raw || !raw.startsWith('/') || raw.startsWith('//')) {
-    return '/dashboard';
-  }
-  return raw;
-}
 
 export function SignInForm({ nextPath }: { nextPath?: string }) {
   const router = useRouter();
@@ -182,7 +176,12 @@ export function SignInForm({ nextPath }: { nextPath?: string }) {
           New to Billo?{' '}
           <Typography
             component={Link}
-            href={nextPath ? `/sign-up?next=${encodeURIComponent(nextPath)}` : '/sign-up'}
+            href={(() => {
+              const safeNext = safeNextPath(nextPath);
+              return safeNext !== '/dashboard'
+                ? `/sign-up?next=${encodeURIComponent(safeNext)}`
+                : '/sign-up';
+            })()}
             variant="body2"
             sx={{
               color: billoVars.brand.accent,

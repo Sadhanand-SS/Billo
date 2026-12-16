@@ -24,6 +24,7 @@ export const signUpSchema = z.object({
       `Password must be at most ${MAX_PASSWORD_LENGTH} characters long.`,
     ),
   inviteToken: z.string().optional(),
+  nextPath: z.string().optional(),
 });
 
 export const issueResetLinkSchema = z.object({

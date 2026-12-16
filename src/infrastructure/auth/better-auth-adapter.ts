@@ -15,6 +15,8 @@ import { auth } from './better-auth';
 const RESET_IDENTIFIER_PREFIX = 'billo-reset:';
 
 export class BetterAuthAdapter implements AuthProviderPort {
+  constructor(private readonly authInstance = auth) {}
+
   async signUpWithEmail(input: {
     name: string;
     email: string;
@@ -22,7 +24,7 @@ export class BetterAuthAdapter implements AuthProviderPort {
     headers: Headers;
   }): Promise<SignUpProviderResult> {
     try {
-      const response = await auth.api.signUpEmail({
+      const response = await this.authInstance.api.signUpEmail({
         body: {
           name: input.name,
           email: input.email,
@@ -62,7 +64,7 @@ export class BetterAuthAdapter implements AuthProviderPort {
     headers: Headers;
   }): Promise<SignInProviderResult> {
     try {
-      const response = await auth.api.signInEmail({
+      const response = await this.authInstance.api.signInEmail({
         body: {
           email: input.email,
           password: input.password,
@@ -94,15 +96,15 @@ export class BetterAuthAdapter implements AuthProviderPort {
   }
 
   async signOutCurrent(headers: Headers): Promise<void> {
-    await auth.api.signOut({ headers });
+    await this.authInstance.api.signOut({ headers });
   }
 
   async revokeAllSessions(headers: Headers): Promise<void> {
-    await auth.api.revokeSessions({ headers });
+    await this.authInstance.api.revokeSessions({ headers });
   }
 
   async getSession(headers: Headers): Promise<AuthSession | null> {
-    const result = await auth.api.getSession({ headers });
+    const result = await this.authInstance.api.getSession({ headers });
     if (!result) {
       return null;
     }

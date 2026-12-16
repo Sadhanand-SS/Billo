@@ -1,6 +1,6 @@
 export type CanRegisterInput = {
-  email: string;
-  inviteToken?: string | null;
+  hasValidInvitation: boolean;
+  isFirstUser: boolean;
 };
 
 export type CanRegisterDecision =
@@ -8,10 +8,17 @@ export type CanRegisterDecision =
   | { allowed: false; code: 'FORBIDDEN'; reason: string };
 
 /**
- * OD-4 policy function (DR-001): Open sign-up (`OD-4b`).
- * Kept as a single policy boundary so switching to invite-only (`OD-4a`)
- * in Phase 3 requires changing only this function.
+ * OD-4a / DR-010 (RC-09): Invite-only sign-up.
+ * Allows registration only with a verified open group invitation, or when the
+ * database contains zero users (first-account bootstrap).
  */
-export function canRegister(_input: CanRegisterInput): CanRegisterDecision {
-  return { allowed: true };
+export function canRegister(input: CanRegisterInput): CanRegisterDecision {
+  if (input.hasValidInvitation || input.isFirstUser) {
+    return { allowed: true };
+  }
+  return {
+    allowed: false,
+    code: 'FORBIDDEN',
+    reason: 'Billo is invite-only. Ask a friend for an invitation link to create an account.',
+  };
 }

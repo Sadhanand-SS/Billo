@@ -1,10 +1,13 @@
+import type { PrismaClient } from '@prisma/client';
 import type { RateLimitCheck, RateLimitPort } from '@/application/ports/auth';
 import { prisma } from '@/infrastructure/db/prisma';
 
 export class PostgresRateLimiter implements RateLimitPort {
+  constructor(private readonly db: PrismaClient = prisma) {}
+
   async check(key: string, max: number, windowMs: number, now: Date): Promise<RateLimitCheck> {
     const cutoff = new Date(now.getTime() - windowMs);
-    const existing = await prisma.billoRateLimit.findUnique({
+    const existing = await this.db.billoRateLimit.findUnique({
       where: { key },
     });
 
@@ -26,7 +29,7 @@ export class PostgresRateLimiter implements RateLimitPort {
 
   async consume(key: string, max: number, windowMs: number, now: Date): Promise<RateLimitCheck> {
     const cutoff = new Date(now.getTime() - windowMs);
-    const rows = await prisma.$queryRaw<Array<{ count: number; window_start: Date }>>`
+    const rows = await this.db.$queryRaw<Array<{ count: number; window_start: Date }>>`
       INSERT INTO billo_rate_limit ("key", window_start, count)
       VALUES (${key}, ${now}, 1)
       ON CONFLICT ("key") DO UPDATE SET
@@ -50,7 +53,7 @@ export class PostgresRateLimiter implements RateLimitPort {
   }
 
   async reset(key: string): Promise<void> {
-    await prisma.billoRateLimit.deleteMany({
+    await this.db.billoRateLimit.deleteMany({
       where: { key },
     });
   }

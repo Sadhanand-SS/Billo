@@ -89,3 +89,9 @@ export interface LoggerPort {
   info(entry: LogEntry): void;
   error(entry: LogEntry): void;
 }
+
+export interface RegistrationGatePort {
+  isValidInviteTokenHash(tokenHash: string, now: Date): Promise<boolean>;
+  hasAnyUser(): Promise<boolean>;
+  withBootstrapLock<T>(now: Date, fn: (isFirstUserLocked: boolean) => Promise<T>): Promise<T>;
+}

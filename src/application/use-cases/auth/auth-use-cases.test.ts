@@ -9,6 +9,7 @@ import type {
   PasswordResetPort,
   RateLimitCheck,
   RateLimitPort,
+  RegistrationGatePort,
   TokenCryptoPort,
 } from '@/application/ports/auth';
 import { createConsumePasswordResetUseCase } from './consume-password-reset';
@@ -163,13 +164,47 @@ function createTestHarness(ownerEmail = 'owner@billo.test') {
     },
   };
 
+  const validTokenHashes = new Set<string>();
+  let bootstrapBusy = false;
+
+  const registrationGate: RegistrationGatePort = {
+    async isValidInviteTokenHash(tokenHash) {
+      return validTokenHashes.has(tokenHash);
+    },
+    async hasAnyUser() {
+      return users.size > 0;
+    },
+    async withBootstrapLock(_now, fn) {
+      if (bootstrapBusy) {
+        return fn(false);
+      }
+      bootstrapBusy = true;
+      try {
+        return await fn(users.size === 0);
+      } finally {
+        bootstrapBusy = false;
+      }
+    },
+  };
+
   return {
     users,
     verifications,
     activeSessions,
     logs,
     clock,
-    registerUser: createRegisterUserUseCase({ authProvider, rateLimiter, clock, ids, logger }),
+    seedValidInviteToken: (rawToken: string) => {
+      validTokenHashes.add(tokenCrypto.sha256Hex(rawToken));
+    },
+    registerUser: createRegisterUserUseCase({
+      authProvider,
+      rateLimiter,
+      registrationGate,
+      tokenCrypto,
+      clock,
+      ids,
+      logger,
+    }),
     signInUser: createSignInUserUseCase({ authProvider, rateLimiter, clock, ids, logger }),
     signOut: createSignOutUseCase({ authProvider, ids, logger }),
     issueReset: createIssuePasswordResetLinkUseCase({
@@ -263,6 +298,8 @@ describe('Auth use cases (FR-AUTH-1..10, DR-001, DR-002)', () => {
 
   it('supports owner-issued single-use expiring hashed reset links and revokes all sessions (OD-8b, FR-AUTH-6)', async () => {
     const h = createTestHarness('owner@billo.test');
+    const inviteToken = 'invite_token_valid_1234567890';
+    h.seedValidInviteToken(inviteToken);
     await h.registerUser({
       name: 'Owner',
       email: 'owner@billo.test',
@@ -274,6 +311,7 @@ describe('Auth use cases (FR-AUTH-1..10, DR-001, DR-002)', () => {
       name: 'Chitra',
       email: 'chitra@billo.test',
       password: 'old-password-123',
+      inviteToken,
       clientIp: '1.1.1.2',
       headers: new Headers(),
     });
@@ -337,5 +375,49 @@ describe('Auth use cases (FR-AUTH-1..10, DR-001, DR-002)', () => {
     const res = await h.signOut.signOutAllSessions(new Headers({ 'x-session-id': 'sess-user-1' }));
     expect(res.ok).toBe(true);
     expect(h.activeSessions.has('sess-user-1')).toBe(false);
+  });
+
+  it('enforces DR-010 invite-only gate: allows 1st bootstrap user, blocks uninvited 2nd user, allows /invite nextPath', async () => {
+    const h = createTestHarness();
+    const validRaw = 'invite_token_open_1234567890abcdef';
+    h.seedValidInviteToken(validRaw);
+
+    const first = await h.registerUser({
+      name: 'First',
+      email: 'first@billo.test',
+      password: 'first-password-123',
+      clientIp: '1.1.1.1',
+      headers: new Headers(),
+    });
+    expect(first.ok).toBe(true);
+
+    const noInvite = await h.registerUser({
+      name: 'Stranger',
+      email: 'stranger@billo.test',
+      password: 'stranger-password-123',
+      clientIp: '1.1.1.2',
+      headers: new Headers(),
+    });
+    expect(noInvite).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+
+    const invalidInvite = await h.registerUser({
+      name: 'Stranger',
+      email: 'stranger@billo.test',
+      password: 'stranger-password-123',
+      inviteToken: 'invalid_token_1234567890',
+      clientIp: '1.1.1.3',
+      headers: new Headers(),
+    });
+    expect(invalidInvite).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+
+    const viaNextPath = await h.registerUser({
+      name: 'Friend',
+      email: 'friend@billo.test',
+      password: 'friend-password-123',
+      nextPath: `/invite/${validRaw}`,
+      clientIp: '1.1.1.4',
+      headers: new Headers(),
+    });
+    expect(viaNextPath.ok).toBe(true);
   });
 });

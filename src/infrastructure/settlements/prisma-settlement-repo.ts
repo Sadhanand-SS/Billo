@@ -6,6 +6,7 @@ import type {
   VoidSettlementInput,
 } from '@/application/ports/settlements';
 import { type MembershipSnapshot, canViewGroup } from '@/domain/policies/group-policies';
+import { formatINR, toPaise } from '@/domain/money/paise';
 import {
   canRecordSettlement,
   canVoidSettlement,
@@ -32,7 +33,7 @@ export class PrismaSettlementRepository implements SettlementRepositoryPort {
       groupId: input.groupId,
       requestId: input.requestId,
       work: async (tx, actor, netsBefore) => {
-        // Hard idempotency check (FR-SET-4): return original without duplicate or new audit event
+        // Hard idempotency check (FR-SET-4, RC-32): exact replay returns original; mismatched payload is refused
         const existingByKey = await tx.settlement.findUnique({
           where: {
             groupId_idempotencyKey: {
@@ -40,9 +41,29 @@ export class PrismaSettlementRepository implements SettlementRepositoryPort {
               idempotencyKey: input.idempotencyKey,
             },
           },
-          select: { id: true },
+          select: {
+            id: true,
+            fromUserId: true,
+            toUserId: true,
+            amountPaise: true,
+            settledOn: true,
+          },
         });
         if (existingByKey) {
+          const samePayload =
+            existingByKey.fromUserId === input.fromUserId &&
+            existingByKey.toUserId === input.toUserId &&
+            existingByKey.amountPaise === input.amountPaise &&
+            utcDateToDateString(existingByKey.settledOn) === input.settledOn;
+          if (!samePayload) {
+            return {
+              ok: false,
+              result: fail(
+                'VALIDATION_FAILED',
+                `${formatINR(toPaise(existingByKey.amountPaise))} was already recorded from this form. Close it and check the history.`,
+              ),
+            };
+          }
           return {
             ok: true,
             data: { id: existingByKey.id, replayed: true },
@@ -172,10 +193,19 @@ export class PrismaSettlementRepository implements SettlementRepositoryPort {
           };
         }
 
+        const activePartyCount = await tx.groupMember.count({
+          where: {
+            groupId: input.groupId,
+            status: 'ACTIVE',
+            userId: { in: [existing.fromUserId, existing.toUserId] },
+          },
+        });
+
         const decision = canVoidSettlement(actor, {
           fromUserId: existing.fromUserId,
           toUserId: existing.toUserId,
           voidedAt: existing.voidedAt,
+          bothPartiesActive: activePartyCount === 2,
         });
         if (!decision.allowed) {
           return {

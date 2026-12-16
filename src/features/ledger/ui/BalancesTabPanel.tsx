@@ -164,6 +164,9 @@ export function BalancesTabPanel({
   const myPaidPaise = me?.paidPaise ?? 0;
   const mySharePaise = me?.sharePaise ?? 0;
   const myNetPaise = me?.netPaise ?? 0;
+  const activeMemberIds = new Set(
+    ledger.members.filter((m) => m.status === 'ACTIVE').map((m) => m.userId),
+  );
 
   return (
     <Stack spacing={2.5}>
@@ -596,6 +599,8 @@ export function BalancesTabPanel({
               const isInactive = isVoided || isArchivedSettlement;
               const isParty =
                 item.fromUserId === currentUserId || item.toUserId === currentUserId;
+              const bothPartiesActive =
+                activeMemberIds.has(item.fromUserId) && activeMemberIds.has(item.toUserId);
               return (
                 <Stack
                   key={item.id}
@@ -674,7 +679,7 @@ export function BalancesTabPanel({
                     >
                       {formatINR(item.amountPaise)}
                     </Typography>
-                    {!isInactive && canMutate && isParty ? (
+                    {!isInactive && canMutate && isParty && bothPartiesActive ? (
                       <Button
                         size="small"
                         color="error"

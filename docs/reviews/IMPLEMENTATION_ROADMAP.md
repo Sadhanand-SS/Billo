@@ -124,12 +124,14 @@ From batch 2 onwards, also `pnpm test:integration` (added in that batch).
 **Files:** `settlement-rules.ts`; `prisma-settlement-repo.ts`; `BalancesTabPanel.tsx`; `prisma-group-repo.ts`; `analytics.ts`; `AnalyticsView.tsx`.
 
 **Acceptance criteria**
-- [ ] Voiding a settlement with a former member is refused, and the button is hidden.
-- [ ] The same key with a different amount is refused, with a message naming the recorded amount.
-- [ ] A removed member's own links stop working.
-- [ ] "Outstanding now" equals the sum of suggestions under every filter.
+- [x] Voiding a settlement with a former member is refused, and the button is hidden.
+- [x] The same key with a different amount is refused, with a message naming the recorded amount.
+- [x] A removed member's own links stop working.
+- [x] "Outstanding now" equals the sum of suggestions under every filter.
 
 **Verify:** standard and integration checks; the analytics property test.
+
+**Status:** Batch 4 implemented and verified (`RC-06`, `RC-10`, `RC-21`, `RC-32`), including `F-06` regression promotion, `RC-10` multi-group property test, and PostgreSQL 18.4 compliance integration tests.
 
 ---
 

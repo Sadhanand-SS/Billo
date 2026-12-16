@@ -39,8 +39,13 @@ describe('settlement domain rules (OD-5a, OD-6a, OD-7a)', () => {
     if (!former.allowed) expect(former.code).toBe('NOT_A_MEMBER');
   });
 
-  it('OD-7a: allows either party to void once, rejects third party or already-voided', () => {
-    const live = { fromUserId: 'u1', toUserId: 'u2', voidedAt: null };
+  it('OD-7a & RC-06: allows either party to void once when both active, rejects third party, voided, or departed party', () => {
+    const live = {
+      fromUserId: 'u1',
+      toUserId: 'u2',
+      voidedAt: null,
+      bothPartiesActive: true,
+    };
     expect(canVoidSettlement(activeMember('u1'), live)).toEqual({ allowed: true });
     expect(canVoidSettlement(activeMember('u2'), live)).toEqual({ allowed: true });
 
@@ -54,6 +59,13 @@ describe('settlement domain rules (OD-5a, OD-6a, OD-7a)', () => {
     });
     expect(alreadyVoided.allowed).toBe(false);
     if (!alreadyVoided.allowed) expect(alreadyVoided.code).toBe('VALIDATION_FAILED');
+
+    const formerCounterparty = canVoidSettlement(activeMember('u1'), {
+      ...live,
+      bothPartiesActive: false,
+    });
+    expect(formerCounterparty.allowed).toBe(false);
+    if (!formerCounterparty.allowed) expect(formerCounterparty.code).toBe('FORMER_MEMBER_AFFECTED');
   });
 
   it('OD-5a: enforces different active parties, valid date/amount, and net-authoritative cap', () => {

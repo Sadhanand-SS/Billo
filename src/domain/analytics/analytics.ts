@@ -579,16 +579,21 @@ export function computePureAnalytics(params: {
     pairSettled.set(key, cur);
   }
 
-  // Remaining net to settle across groups in filtered scope
+  // RC-10 (A-14): Outstanding balance is an all-time ledger figure, scoped only by groupId
+  const inGroup = (groupId: string | undefined) =>
+    !criteria.groupId || groupId === criteria.groupId;
+  const ledgerExpenses = params.expenses.filter((e) => inGroup(e.groupId));
+  const ledgerSettlements = (params.settlements ?? []).filter((s) => inGroup(s.groupId));
+
   const expensesByGroup = new Map<string, AnalyticsExpenseInput[]>();
-  for (const e of filtered) {
+  for (const e of ledgerExpenses) {
     const gid = e.groupId ?? '__single__';
     const arr = expensesByGroup.get(gid) ?? [];
     arr.push(e);
     expensesByGroup.set(gid, arr);
   }
   const settlementsByGroup = new Map<string, AnalyticsSettlementInput[]>();
-  for (const s of filteredSettlements) {
+  for (const s of ledgerSettlements) {
     const gid = s.groupId ?? '__single__';
     const arr = settlementsByGroup.get(gid) ?? [];
     arr.push(s);
@@ -623,7 +628,7 @@ export function computePureAnalytics(params: {
       ? [
           {
             key: '__remaining__',
-            label: 'Remaining to settle',
+            label: 'Outstanding now (all time)',
             amountPaise: toPaise(remainingToSettle),
             percentBp: pieDenom > 0 ? intDiv(remainingToSettle * 10_000, pieDenom) : 0,
             kind: 'REMAINING' as const,

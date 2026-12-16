@@ -639,7 +639,7 @@ export function AnalyticsView({
                   Settlements breakdown
                 </Typography>
                 <Typography variant="caption" sx={{ color: billoVars.color.text.secondary }}>
-                  Repayments recorded vs remaining outstanding balance. Pie charts apply strictly to settlements.
+                  Filtered repayments recorded vs Outstanding now (all time). Pie charts apply strictly to settlements.
                 </Typography>
                 <ChartFilterControls
                   title="settlements"

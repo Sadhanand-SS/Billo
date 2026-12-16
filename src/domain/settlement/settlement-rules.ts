@@ -12,7 +12,8 @@ export type SettlementPolicyDecision =
         | 'MEMBER_NOT_ACTIVE'
         | 'SAME_PARTY'
         | 'SETTLEMENT_EXCEEDS_BALANCE'
-        | 'VALIDATION_FAILED';
+        | 'VALIDATION_FAILED'
+        | 'FORMER_MEMBER_AFFECTED';
       message: string;
     };
 
@@ -44,11 +45,18 @@ export function canRecordSettlement(
 }
 
 /**
- * OD-7a: Either party (payer or payee) who is an ACTIVE member may void a non-void settlement once.
+ * OD-7a & RC-06 (INV-11): Either party (payer or payee) who is an ACTIVE member may void a
+ * non-void settlement once, provided both settlement parties are currently ACTIVE (so voiding
+ * never reopens a debt for a departed LEFT / REMOVED member).
  */
 export function canVoidSettlement(
   actor: MembershipSnapshot | null | undefined,
-  settlement: { fromUserId: string; toUserId: string; voidedAt: Date | null },
+  settlement: {
+    fromUserId: string;
+    toUserId: string;
+    voidedAt: Date | null;
+    bothPartiesActive: boolean;
+  },
 ): SettlementPolicyDecision {
   const activeCheck = requireActiveMember(actor);
   if (!activeCheck.allowed) {
@@ -71,6 +79,15 @@ export function canVoidSettlement(
       allowed: false,
       code: 'VALIDATION_FAILED',
       message: 'This settlement has already been voided.',
+    };
+  }
+
+  if (!settlement.bothPartiesActive) {
+    return {
+      allowed: false,
+      code: 'FORMER_MEMBER_AFFECTED',
+      message:
+        'A party to this settlement has left the group, so voiding it would reopen a balance for them. Re-invite them first.',
     };
   }
 

@@ -11,7 +11,7 @@ import {
 
 const NOW = new Date('2026-12-15T12:00:00Z');
 
-describe('Review findings regression & target specs (Batch 3 fixed, Batch 4 pending)', () => {
+describe('Review findings regression specs (Batch 3 & Batch 4 fixed)', () => {
   afterAll(async () => {
     await disconnectPrismaAfterTests();
   });
@@ -148,13 +148,14 @@ describe('Review findings regression & target specs (Batch 3 fixed, Batch 4 pend
   describe('F-06 (Batch 4): voiding a settlement involving a departed member must be refused', () => {
     let groupId: string;
     let ownerId: string;
+    let bharatId: string;
     let settlementId: string;
 
     beforeAll(async () => {
       const seeded = await seedGroupWithMembers(['Asha', 'Bharat']);
       groupId = seeded.groupId;
       ownerId = seeded.owner.id;
-      const bharatId = seeded.members[1]!.id;
+      bharatId = seeded.members[1]!.id;
 
       const exp = await testRepos.expenses.createExpense({
         groupId,
@@ -195,7 +196,8 @@ describe('Review findings regression & target specs (Batch 3 fixed, Batch 4 pend
       if (!left.ok) throw new Error(`Setup leaveGroup failed: ${left.message}`);
     });
 
-    it.fails('F-06: voiding a settlement involving a departed member returns FORMER_MEMBER_AFFECTED', async () => {
+    it('F-06: voiding a settlement involving a departed member returns FORMER_MEMBER_AFFECTED', async () => {
+      const auditsBefore = await prisma.auditEvent.count({ where: { groupId } });
       const voidRes = await testRepos.settlements.voidSettlement({
         groupId,
         settlementId,
@@ -205,6 +207,11 @@ describe('Review findings regression & target specs (Batch 3 fixed, Batch 4 pend
         requestId: uuid(),
       });
       expect(voidRes).toMatchObject({ ok: false, code: 'FORMER_MEMBER_AFFECTED' });
+      expect(await netsOf(groupId, ownerId)).toEqual({
+        [ownerId]: 0,
+        [bharatId]: 0,
+      });
+      expect(await prisma.auditEvent.count({ where: { groupId } })).toBe(auditsBefore);
     });
   });
 

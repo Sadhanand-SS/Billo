@@ -449,6 +449,12 @@ export class PrismaGroupRepository implements GroupRepositoryPort {
         },
       });
 
+      // RC-21: revoke any open invitation created by the departing member inside the group lock
+      await tx.invitation.updateMany({
+        where: { groupId: input.groupId, createdBy: input.actorUserId, revokedAt: null },
+        data: { revokedAt: input.now, revokedBy: input.actorUserId },
+      });
+
       await tx.auditEvent.create({
         data: {
           groupId: input.groupId,
@@ -509,6 +515,12 @@ export class PrismaGroupRepository implements GroupRepositoryPort {
           leftAt: input.now,
           removedBy: input.actorUserId,
         },
+      });
+
+      // RC-21: revoke open invitations created by the removed member so they cannot self-rejoin via old links
+      await tx.invitation.updateMany({
+        where: { groupId: input.groupId, createdBy: input.targetUserId, revokedAt: null },
+        data: { revokedAt: input.now, revokedBy: input.actorUserId },
       });
 
       await tx.auditEvent.create({

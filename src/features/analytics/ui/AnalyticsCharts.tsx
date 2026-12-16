@@ -977,7 +977,7 @@ export function SettlementPieChart({
           >
             {activeSlice
               ? activeSlice.kind === 'REMAINING'
-                ? 'Remaining'
+                ? 'Outstanding'
                 : 'Settled'
               : 'Total volume'}
           </Typography>

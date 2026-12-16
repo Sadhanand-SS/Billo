@@ -1,0 +1,406 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Better Auth owned tables (§12.3, §12.12) — Billo references only user.id
+// ---------------------------------------------------------------------------
+
+model User {
+  id            String   @id
+  name          String
+  email         String   @unique
+  emailVerified Boolean  @default(false) @map("email_verified")
+  image         String?
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  sessions            Session[]
+  accounts            Account[]
+  userPreference      UserPreference?
+  createdGroups       ExpenseGroup[]       @relation("GroupCreatedBy")
+  memberships         GroupMember[]        @relation("MemberUser")
+  removedMembers      GroupMember[]        @relation("MemberRemovedBy")
+  createdInvitations  Invitation[]         @relation("InvitationCreatedBy")
+  revokedInvitations  Invitation[]         @relation("InvitationRevokedBy")
+  invitationResponses InvitationResponse[] @relation("InvitationResponder")
+  auditEvents         AuditEvent[]         @relation("AuditActor")
+  createdExpenses     Expense[]            @relation("ExpenseCreatedBy")
+  updatedExpenses     Expense[]            @relation("ExpenseUpdatedBy")
+  deletedExpenses     Expense[]            @relation("ExpenseDeletedBy")
+  archivedExpenses    Expense[]            @relation("ExpenseArchivedBy")
+  createdSettlements  Settlement[]         @relation("SettlementCreatedBy")
+  voidedSettlements   Settlement[]         @relation("SettlementVoidedBy")
+  palettes            Palette[]            @relation("PaletteOwner")
+
+  @@map("user")
+}
+
+model Session {
+  id        String   @id
+  expiresAt DateTime @map("expires_at") @db.Timestamptz(6)
+  token     String   @unique
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  ipAddress String?  @map("ip_address")
+  userAgent String?  @map("user_agent")
+  userId    String   @map("user_id")
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("session")
+}
+
+model Account {
+  id                    String    @id
+  accountId             String    @map("account_id")
+  providerId            String    @map("provider_id")
+  userId                String    @map("user_id")
+  user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  accessToken           String?   @map("access_token")
+  refreshToken          String?   @map("refresh_token")
+  idToken               String?   @map("id_token")
+  accessTokenExpiresAt  DateTime? @map("access_token_expires_at") @db.Timestamptz(6)
+  refreshTokenExpiresAt DateTime? @map("refresh_token_expires_at") @db.Timestamptz(6)
+  scope                 String?
+  password              String?
+  createdAt             DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt             DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([userId])
+  @@map("account")
+}
+
+model Verification {
+  id         String   @id
+  identifier String
+  value      String
+  expiresAt  DateTime @map("expires_at") @db.Timestamptz(6)
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt  DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([identifier])
+  @@map("verification")
+}
+
+model RateLimit {
+  id          String @id
+  key         String @unique
+  count       Int
+  lastRequest BigInt @map("last_request")
+
+  @@map("rate_limit")
+}
+
+// ---------------------------------------------------------------------------
+// Billo preferences & rate limit (§12.10, §12.12)
+// ---------------------------------------------------------------------------
+
+enum ThemeMode {
+  LIGHT
+  DARK
+  SYSTEM
+
+  @@map("theme_mode")
+}
+
+model UserPreference {
+  userId           String    @id @map("user_id")
+  user             User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  themeMode        ThemeMode @default(SYSTEM) @map("theme_mode")
+  activePaletteRef String    @default("builtin:billo") @map("active_palette_ref") @db.VarChar(60)
+  updatedAt        DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("user_preference")
+}
+
+model BilloRateLimit {
+  key         String   @id @db.VarChar(255)
+  windowStart DateTime @map("window_start") @db.Timestamptz(6)
+  count       Int      @default(0)
+
+  @@map("billo_rate_limit")
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3: Groups, memberships, invitations, and append-only audit log (§12.4, §12.5, §12.9)
+// ---------------------------------------------------------------------------
+
+enum GroupRole {
+  OWNER
+  MEMBER
+
+  @@map("group_role")
+}
+
+enum MemberStatus {
+  ACTIVE
+  LEFT
+  REMOVED
+
+  @@map("member_status")
+}
+
+enum InvitationResponseType {
+  ACCEPTED
+  DECLINED
+
+  @@map("invitation_response_type")
+}
+
+enum AuditAction {
+  GROUP_CREATED
+  GROUP_UPDATED
+  GROUP_ARCHIVED
+  GROUP_UNARCHIVED
+  INVITATION_CREATED
+  INVITATION_REVOKED
+  MEMBER_JOINED
+  INVITATION_DECLINED
+  MEMBER_LEFT
+  MEMBER_REMOVED
+  OWNERSHIP_TRANSFERRED
+  EXPENSE_CREATED
+  EXPENSE_UPDATED
+  EXPENSE_DELETED
+  SETTLEMENT_CREATED
+  SETTLEMENT_VOIDED
+
+  @@map("audit_action")
+}
+
+enum AuditEntityType {
+  GROUP
+  MEMBER
+  INVITATION
+  EXPENSE
+  SETTLEMENT
+
+  @@map("audit_entity_type")
+}
+
+model ExpenseGroup {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name        String    @db.VarChar(60)
+  description String?   @db.VarChar(280)
+  createdBy   String    @map("created_by")
+  creator     User      @relation("GroupCreatedBy", fields: [createdBy], references: [id], onDelete: Restrict)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+  archivedAt  DateTime? @map("archived_at") @db.Timestamptz(6)
+
+  members     GroupMember[]
+  invitations Invitation[]
+  expenses    Expense[]
+  settlements Settlement[]
+  auditEvents AuditEvent[]
+
+  @@map("expense_group")
+}
+
+model GroupMember {
+  groupId   String       @map("group_id") @db.Uuid
+  group     ExpenseGroup @relation(fields: [groupId], references: [id], onDelete: Restrict)
+  userId    String       @map("user_id")
+  user      User         @relation("MemberUser", fields: [userId], references: [id], onDelete: Restrict)
+  role      GroupRole
+  status    MemberStatus
+  joinedAt  DateTime     @default(now()) @map("joined_at") @db.Timestamptz(6)
+  leftAt    DateTime?    @map("left_at") @db.Timestamptz(6)
+  removedBy String?      @map("removed_by")
+  remover   User?        @relation("MemberRemovedBy", fields: [removedBy], references: [id], onDelete: Restrict)
+
+  paidExpenses        Expense[]      @relation("ExpensePayer")
+  expenseSplits       ExpenseSplit[] @relation("SplitParticipant")
+  paidSettlements     Settlement[]   @relation("SettlementPayer")
+  receivedSettlements Settlement[]   @relation("SettlementPayee")
+
+  @@id([groupId, userId])
+  @@index([userId, status])
+  @@map("group_member")
+}
+
+model Invitation {
+  id           String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  groupId      String       @map("group_id") @db.Uuid
+  group        ExpenseGroup @relation(fields: [groupId], references: [id], onDelete: Restrict)
+  tokenHash    String       @unique @map("token_hash") @db.Char(64)
+  createdBy    String       @map("created_by")
+  creator      User         @relation("InvitationCreatedBy", fields: [createdBy], references: [id], onDelete: Restrict)
+  createdAt    DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  expiresAt    DateTime     @map("expires_at") @db.Timestamptz(6)
+  maxUses      Int          @default(1) @map("max_uses") @db.SmallInt
+  useCount     Int          @default(0) @map("use_count") @db.SmallInt
+  revokedAt    DateTime?    @map("revoked_at") @db.Timestamptz(6)
+  revokedBy    String?      @map("revoked_by")
+  revoker      User?        @relation("InvitationRevokedBy", fields: [revokedBy], references: [id], onDelete: Restrict)
+  inviteeEmail String?      @map("invitee_email")
+
+  responses InvitationResponse[]
+
+  @@index([groupId, createdAt(sort: Desc)])
+  @@map("invitation")
+}
+
+model InvitationResponse {
+  invitationId String                 @map("invitation_id") @db.Uuid
+  invitation   Invitation             @relation(fields: [invitationId], references: [id], onDelete: Restrict)
+  userId       String                 @map("user_id")
+  user         User                   @relation("InvitationResponder", fields: [userId], references: [id], onDelete: Restrict)
+  response     InvitationResponseType
+  respondedAt  DateTime               @default(now()) @map("responded_at") @db.Timestamptz(6)
+
+  @@id([invitationId, userId])
+  @@map("invitation_response")
+}
+
+model AuditEvent {
+  id          BigInt          @id @default(autoincrement())
+  groupId     String?         @map("group_id") @db.Uuid
+  group       ExpenseGroup?   @relation(fields: [groupId], references: [id], onDelete: Restrict)
+  actorUserId String          @map("actor_user_id")
+  actor       User            @relation("AuditActor", fields: [actorUserId], references: [id], onDelete: Restrict)
+  occurredAt  DateTime        @default(now()) @map("occurred_at") @db.Timestamptz(6)
+  action      AuditAction
+  entityType  AuditEntityType @map("entity_type")
+  entityId    String          @map("entity_id")
+  before      Json?
+  after       Json?
+  effects     Json?
+  requestId   String          @map("request_id")
+
+  @@index([groupId, occurredAt(sort: Desc)])
+  @@index([entityType, entityId])
+  @@map("audit_event")
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4: Expenses and splits (§12.6, §12.7)
+// ---------------------------------------------------------------------------
+
+enum ExpenseCategory {
+  FOOD_AND_DRINKS
+  GROCERIES
+  TRANSPORT
+  TRAVEL
+  STAY
+  RENT
+  UTILITIES
+  ENTERTAINMENT
+  SHOPPING
+  HEALTH
+  GIFTS
+  OTHER
+
+  @@map("expense_category")
+}
+
+enum SplitMethod {
+  EQUAL
+  EXACT
+  PERCENTAGE
+
+  @@map("split_method")
+}
+
+model Expense {
+  id          String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  groupId     String          @map("group_id") @db.Uuid
+  group       ExpenseGroup    @relation(fields: [groupId], references: [id], onDelete: Restrict)
+  payerUserId String          @map("payer_user_id")
+  payer       GroupMember     @relation("ExpensePayer", fields: [groupId, payerUserId], references: [groupId, userId], onDelete: Restrict)
+  amountPaise Int             @map("amount_paise")
+  expenseDate DateTime        @map("expense_date") @db.Date
+  category    ExpenseCategory
+  description String          @db.VarChar(140)
+  splitMethod SplitMethod     @map("split_method")
+  version     Int             @default(1)
+  createdBy   String          @map("created_by")
+  creator     User            @relation("ExpenseCreatedBy", fields: [createdBy], references: [id], onDelete: Restrict)
+  updatedBy   String?         @map("updated_by")
+  updater     User?           @relation("ExpenseUpdatedBy", fields: [updatedBy], references: [id], onDelete: Restrict)
+  deletedBy   String?         @map("deleted_by")
+  deleter     User?           @relation("ExpenseDeletedBy", fields: [deletedBy], references: [id], onDelete: Restrict)
+  archivedBy  String?         @map("archived_by")
+  archiver    User?           @relation("ExpenseArchivedBy", fields: [archivedBy], references: [id], onDelete: Restrict)
+  createdAt   DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime        @updatedAt @map("updated_at") @db.Timestamptz(6)
+  deletedAt   DateTime?       @map("deleted_at") @db.Timestamptz(6)
+  archivedAt  DateTime?       @map("archived_at") @db.Timestamptz(6)
+
+  splits ExpenseSplit[]
+
+  @@unique([id, groupId])
+  @@index([groupId, payerUserId])
+  @@index([groupId, archivedAt])
+  @@map("expense")
+}
+
+model ExpenseSplit {
+  expenseId  String      @map("expense_id") @db.Uuid
+  groupId    String      @map("group_id") @db.Uuid
+  userId     String      @map("user_id")
+  expense    Expense     @relation(fields: [expenseId, groupId], references: [id, groupId], onDelete: Restrict)
+  member     GroupMember @relation("SplitParticipant", fields: [groupId, userId], references: [groupId, userId], onDelete: Restrict)
+  sharePaise Int         @map("share_paise")
+  inputBp    Int?        @map("input_bp")
+  inputPaise Int?        @map("input_paise")
+
+  @@id([expenseId, userId])
+  @@index([userId])
+  @@map("expense_split")
+}
+
+// ---------------------------------------------------------------------------
+// Phase 6: Settlements (§12.8, §12.13)
+// ---------------------------------------------------------------------------
+
+model Settlement {
+  id             String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  groupId        String       @map("group_id") @db.Uuid
+  group          ExpenseGroup @relation(fields: [groupId], references: [id], onDelete: Restrict)
+  fromUserId     String       @map("from_user_id")
+  payer          GroupMember  @relation("SettlementPayer", fields: [groupId, fromUserId], references: [groupId, userId], onDelete: Restrict)
+  toUserId       String       @map("to_user_id")
+  payee          GroupMember  @relation("SettlementPayee", fields: [groupId, toUserId], references: [groupId, userId], onDelete: Restrict)
+  amountPaise    Int          @map("amount_paise")
+  settledOn      DateTime     @map("settled_on") @db.Date
+  note           String?      @db.VarChar(140)
+  idempotencyKey String       @map("idempotency_key") @db.Uuid
+  createdBy      String       @map("created_by")
+  creator        User         @relation("SettlementCreatedBy", fields: [createdBy], references: [id], onDelete: Restrict)
+  createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  voidedAt       DateTime?    @map("voided_at") @db.Timestamptz(6)
+  voidedBy       String?      @map("voided_by")
+  voider         User?        @relation("SettlementVoidedBy", fields: [voidedBy], references: [id], onDelete: Restrict)
+  voidReason     String?      @map("void_reason") @db.VarChar(140)
+
+  @@unique([groupId, idempotencyKey])
+  @@index([groupId, settledOn(sort: Desc)])
+  @@map("settlement")
+}
+
+// ---------------------------------------------------------------------------
+// Phase 9: Custom user palettes (§12.11)
+// ---------------------------------------------------------------------------
+
+model Palette {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  ownerUserId   String   @map("owner_user_id")
+  owner         User     @relation("PaletteOwner", fields: [ownerUserId], references: [id], onDelete: Cascade)
+  name          String   @db.VarChar(40)
+  seeds         Json
+  retiredSeeds  Json     @default("[]") @map("retired_seeds")
+  configVersion Int      @default(1) @map("config_version")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([ownerUserId])
+  @@map("palette")
+}

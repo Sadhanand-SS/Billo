@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate Prisma client
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/billo
+          DIRECT_URL: postgresql://postgres:postgres@localhost:5432/billo
+        run: pnpm exec prisma generate
+
+      - name: Typecheck
+        run: pnpm run typecheck
+
+      - name: Lint (layer boundaries and token rules)
+        run: pnpm run lint
+
+      - name: Unit and policy tests
+        run: pnpm run test
+
+      - name: Dependency audit
+        run: pnpm audit --audit-level=high

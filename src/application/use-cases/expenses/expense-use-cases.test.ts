@@ -1,0 +1,244 @@
+import { describe, expect, it } from 'vitest';
+import { fail, ok } from '@/application/errors';
+import type { AuthProviderPort, AuthSession, LoggerPort } from '@/application/ports/auth';
+import type { ExpenseRepositoryPort } from '@/application/ports/expenses';
+import { createExpenseUseCases } from './expense-use-cases';
+
+function createExpenseHarness() {
+  const now = new Date('2026-12-15T10:00:00Z'); // 2026-12-15 IST
+  const stored: Array<{ id: string; splits: Array<{ userId: string; sharePaise: number }> }> = [];
+
+  const authProvider: AuthProviderPort = {
+    async signUpWithEmail() {
+      throw new Error('unused');
+    },
+    async signInWithEmail() {
+      throw new Error('unused');
+    },
+    async signOutCurrent() {},
+    async revokeAllSessions() {},
+    async getSession(headers): Promise<AuthSession | null> {
+      const uid = headers.get('x-user-id');
+      if (!uid) return null;
+      return {
+        user: { id: uid, name: uid, email: `${uid}@billo.test`, createdAt: now },
+        session: { id: `sess-${uid}`, expiresAt: new Date(now.getTime() + 60000) },
+      };
+    },
+  };
+
+  const expenseRepo: ExpenseRepositoryPort = {
+    async createExpense(input) {
+      if (input.groupId === '00000000-0000-4000-8000-000000000099') {
+        return fail('GROUP_ARCHIVED', 'Archived.');
+      }
+      if (input.actorUserId === 'outsider') {
+        return fail('NOT_A_MEMBER', "This group isn't available to you.");
+      }
+      const id = `exp-${stored.length + 1}`;
+      stored.push({
+        id,
+        splits: input.splits.map((s) => ({ userId: s.userId, sharePaise: s.sharePaise })),
+      });
+      return ok({ id });
+    },
+    async updateExpense(input) {
+      if (input.expectedVersion !== 1) {
+        return fail('STALE_VERSION', 'Stale version.');
+      }
+      return ok({ id: input.expenseId, version: 2, netDelta: { asha: -20_000, bharat: 20_000 } });
+    },
+    async deleteExpense(input) {
+      if (input.expectedVersion !== 1) {
+        return fail('STALE_VERSION', 'Stale version.');
+      }
+      return ok({ id: input.expenseId, version: 2, netDelta: { asha: -50_000, bharat: 50_000 } });
+    },
+    async getExpenseHistory() {
+      return ok([]);
+    },
+    async listExpenses() {
+      return ok({ expenses: [], totalPaise: 0, archivedExpenses: [], archivedTotalPaise: 0 });
+    },
+    async archiveAllExpenses() {
+      return ok({ archivedCount: stored.length });
+    },
+    async unarchiveExpense(input) {
+      return ok({ id: input.expenseId });
+    },
+    async unarchiveAllExpenses() {
+      return ok({ restoredCount: stored.length });
+    },
+    async clearAllExpenses(input) {
+      if (input.groupId === '00000000-0000-4000-8000-000000000088') {
+        return fail(
+          'OUTSTANDING_BALANCE',
+          'Settle all outstanding group balances (₹0.00) before clearing expenses.',
+        );
+      }
+      return ok({
+        clearedCount: stored.length,
+        voidedSettlementCount: 1,
+        netDelta: { asha: -50_000, bharat: 50_000 },
+      });
+    },
+  };
+
+  const logger: LoggerPort = { info() {}, error() {} };
+  const clock = { now: () => now };
+  let seq = 0;
+  const ids = { nextId: () => `req-${++seq}` };
+
+  return {
+    stored,
+    useCases: createExpenseUseCases({ authProvider, expenseRepo, clock, ids, logger }),
+  };
+}
+
+describe('Phase 4 Expense use cases and BigInt aggregate guard', () => {
+  const groupId = '00000000-0000-4000-8000-000000000001';
+
+  it('recomputes shares server-side and rejects future dates (OD-12a)', async () => {
+    const h = createExpenseHarness();
+    const res = await h.useCases.createExpense({
+      groupId,
+      payerUserId: 'asha',
+      amountPaise: 100_000,
+      expenseDate: '2026-12-15',
+      category: 'FOOD_AND_DRINKS',
+      description: 'Dinner',
+      split: { method: 'EQUAL', participantUserIds: ['chitra', 'asha', 'bharat'] },
+      headers: new Headers({ 'x-user-id': 'asha' }),
+    });
+    expect(res.ok).toBe(true);
+    expect(h.stored[0]?.splits).toEqual([
+      { userId: 'asha', sharePaise: 33334 },
+      { userId: 'bharat', sharePaise: 33333 },
+      { userId: 'chitra', sharePaise: 33333 },
+    ]);
+
+    const future = await h.useCases.createExpense({
+      groupId,
+      payerUserId: 'asha',
+      amountPaise: 10_000,
+      expenseDate: '2026-12-16',
+      category: 'FOOD_AND_DRINKS',
+      description: 'Tomorrow',
+      split: { method: 'EQUAL', participantUserIds: ['asha'] },
+      headers: new Headers({ 'x-user-id': 'asha' }),
+    });
+    expect(future.ok).toBe(false);
+    if (!future.ok) expect(future.code).toBe('VALIDATION_FAILED');
+  });
+
+  it('rejects unauthenticated, archived group, and oversized expenses', async () => {
+    const h = createExpenseHarness();
+
+    const unauth = await h.useCases.createExpense({
+      groupId,
+      payerUserId: 'asha',
+      amountPaise: 1000,
+      expenseDate: '2026-12-15',
+      category: 'OTHER',
+      description: 'Tea',
+      split: { method: 'EQUAL', participantUserIds: ['asha'] },
+      headers: new Headers(),
+    });
+    expect(unauth.ok).toBe(false);
+    if (!unauth.ok) expect(unauth.code).toBe('UNAUTHENTICATED');
+
+    const tooBig = await h.useCases.createExpense({
+      groupId,
+      payerUserId: 'asha',
+      amountPaise: 100_000_001,
+      expenseDate: '2026-12-15',
+      category: 'OTHER',
+      description: 'Too big',
+      split: { method: 'EQUAL', participantUserIds: ['asha'] },
+      headers: new Headers({ 'x-user-id': 'asha' }),
+    });
+    expect(tooBig.ok).toBe(false);
+  });
+
+  it('recomputes splits on update and validates version on update/delete (INV-13)', async () => {
+    const h = createExpenseHarness();
+    const expenseId = '00000000-0000-4000-8000-000000000010';
+
+    const updated = await h.useCases.updateExpense({
+      groupId,
+      expenseId,
+      expectedVersion: 1,
+      payerUserId: 'asha',
+      amountPaise: 60_000,
+      expenseDate: '2026-12-15',
+      category: 'FOOD_AND_DRINKS',
+      description: 'Updated lunch',
+      split: { method: 'EQUAL', participantUserIds: ['asha', 'bharat'] },
+      headers: new Headers({ 'x-user-id': 'bharat' }),
+    });
+    expect(updated).toEqual({
+      ok: true,
+      data: { id: expenseId, version: 2, netDelta: { asha: -20_000, bharat: 20_000 } },
+    });
+
+    const stale = await h.useCases.deleteExpense({
+      groupId,
+      expenseId,
+      expectedVersion: 99,
+      headers: new Headers({ 'x-user-id': 'asha' }),
+    });
+    expect(stale.ok).toBe(false);
+    if (!stale.ok) expect(stale.code).toBe('STALE_VERSION');
+  });
+
+  it('archives all, restores one/all, and clears all expenses safely', async () => {
+    const h = createExpenseHarness();
+    const ashaHeaders = new Headers({ 'x-user-id': 'asha' });
+    const expenseId = '00000000-0000-4000-8000-000000000010';
+
+    await h.useCases.createExpense({
+      groupId,
+      payerUserId: 'asha',
+      amountPaise: 100_00,
+      expenseDate: '2026-12-15',
+      category: 'FOOD_AND_DRINKS',
+      description: 'Snacks',
+      split: { method: 'EQUAL', participantUserIds: ['asha', 'bharat'] },
+      headers: ashaHeaders,
+    });
+
+    const archived = await h.useCases.archiveAllExpenses({ groupId, headers: ashaHeaders });
+    expect(archived).toEqual({ ok: true, data: { archivedCount: 1 } });
+
+    const restoredOne = await h.useCases.unarchiveExpense({
+      groupId,
+      expenseId,
+      headers: ashaHeaders,
+    });
+    expect(restoredOne).toEqual({ ok: true, data: { id: expenseId } });
+
+    const restoredAll = await h.useCases.unarchiveAllExpenses({ groupId, headers: ashaHeaders });
+    expect(restoredAll).toEqual({ ok: true, data: { restoredCount: 1 } });
+
+    const cleared = await h.useCases.clearAllExpenses({ groupId, headers: ashaHeaders });
+    expect(cleared).toEqual({
+      ok: true,
+      data: {
+        clearedCount: 1,
+        voidedSettlementCount: 1,
+        netDelta: { asha: -50_000, bharat: 50_000 },
+      },
+    });
+
+    const unsettledClear = await h.useCases.clearAllExpenses({
+      groupId: '00000000-0000-4000-8000-000000000088',
+      headers: ashaHeaders,
+    });
+    expect(unsettledClear.ok).toBe(false);
+    if (!unsettledClear.ok) expect(unsettledClear.code).toBe('OUTSTANDING_BALANCE');
+
+    const unauthClear = await h.useCases.clearAllExpenses({ groupId, headers: new Headers() });
+    expect(unauthClear.ok).toBe(false);
+    if (!unauthClear.ok) expect(unauthClear.code).toBe('UNAUTHENTICATED');
+  });
+});

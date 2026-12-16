@@ -1,18 +1,38 @@
 import type { PrismaClient } from '@prisma/client';
-import type { RegistrationGatePort } from '@/application/ports/auth';
+import type { InviteReservationResult, RegistrationGatePort } from '@/application/ports/auth';
 import { deriveInvitationState } from '@/domain/invitations/invitation-state';
 import { prisma } from '@/infrastructure/db/prisma';
 
-const BOOTSTRAP_LOCK_KEY = 'billo:bootstrap:lock';
-const BOOTSTRAP_LOCK_TTL_MS = 30_000;
+const DEFAULT_BOOTSTRAP_LOCK_TIMEOUT_MS = 120_000;
+const BOOTSTRAP_LOCK_MAX_WAIT_MS = 10_000;
+export const INVITE_REGISTRATION_RESERVATION_TTL_MS = 15 * 60 * 1000;
+
+export function inviteReservationRange(invitationId: string): {
+  prefix: string;
+  upperBound: string;
+} {
+  return {
+    prefix: `invite-reg:${invitationId}:`,
+    upperBound: `invite-reg:${invitationId};`,
+  };
+}
 
 export class PostgresRegistrationGate implements RegistrationGatePort {
-  constructor(private readonly db: PrismaClient = prisma) {}
+  private readonly bootstrapLockTimeoutMs: number;
+
+  constructor(
+    private readonly db: PrismaClient = prisma,
+    options?: { bootstrapLockTimeoutMs?: number },
+  ) {
+    this.bootstrapLockTimeoutMs =
+      options?.bootstrapLockTimeoutMs ?? DEFAULT_BOOTSTRAP_LOCK_TIMEOUT_MS;
+  }
 
   async isValidInviteTokenHash(tokenHash: string, now: Date): Promise<boolean> {
     const inv = await this.db.invitation.findUnique({
       where: { tokenHash },
       select: {
+        id: true,
         expiresAt: true,
         maxUses: true,
         useCount: true,
@@ -23,7 +43,145 @@ export class PostgresRegistrationGate implements RegistrationGatePort {
     if (!inv || inv.group.archivedAt !== null) {
       return false;
     }
-    return deriveInvitationState(inv, now) === 'OPEN';
+    if (deriveInvitationState(inv, now) !== 'OPEN') {
+      return false;
+    }
+
+    const { prefix, upperBound } = inviteReservationRange(inv.id);
+    const staleBefore = new Date(now.getTime() - INVITE_REGISTRATION_RESERVATION_TTL_MS);
+    const rows = await this.db.$queryRaw<Array<{ cnt: number }>>`
+      SELECT COUNT(*)::int AS cnt
+      FROM billo_rate_limit
+      WHERE "key" >= ${prefix} AND "key" < ${upperBound}
+        AND window_start > ${staleBefore}
+    `;
+    const activeReservations = rows[0]?.cnt ?? 0;
+    return activeReservations < inv.maxUses - inv.useCount;
+  }
+
+  async reserveInviteSlot(
+    tokenHash: string,
+    reservationId: string,
+    now: Date,
+  ): Promise<InviteReservationResult> {
+    return this.db.$transaction(async (tx) => {
+      const invHead = await tx.invitation.findUnique({
+        where: { tokenHash },
+        select: { id: true, groupId: true },
+      });
+      if (!invHead) {
+        return { allowed: false };
+      }
+
+      // Lock expense_group before invitation (matches accept/revoke/archive lock order)
+      const lockedGroups = await tx.$queryRaw<Array<{ archived_at: Date | null }>>`
+        SELECT archived_at
+        FROM expense_group
+        WHERE id = ${invHead.groupId}::uuid
+        FOR UPDATE
+      `;
+      const group = lockedGroups[0];
+      if (!group || group.archived_at !== null) {
+        return { allowed: false };
+      }
+
+      const lockedInvRows = await tx.$queryRaw<
+        Array<{
+          id: string;
+          expires_at: Date;
+          max_uses: number;
+          use_count: number;
+          revoked_at: Date | null;
+        }>
+      >`
+        SELECT id, expires_at, max_uses, use_count, revoked_at
+        FROM invitation
+        WHERE id = ${invHead.id}::uuid
+        FOR UPDATE
+      `;
+      const inv = lockedInvRows[0];
+      if (!inv) {
+        return { allowed: false };
+      }
+      if (
+        deriveInvitationState(
+          {
+            expiresAt: inv.expires_at,
+            maxUses: inv.max_uses,
+            useCount: inv.use_count,
+            revokedAt: inv.revoked_at,
+          },
+          now,
+        ) !== 'OPEN'
+      ) {
+        return { allowed: false };
+      }
+
+      const { prefix, upperBound } = inviteReservationRange(inv.id);
+      const staleBefore = new Date(now.getTime() - INVITE_REGISTRATION_RESERVATION_TTL_MS);
+
+      await tx.$executeRaw`
+        DELETE FROM billo_rate_limit
+        WHERE "key" >= ${prefix} AND "key" < ${upperBound}
+          AND window_start <= ${staleBefore}
+      `;
+
+      const activeRows = await tx.$queryRaw<Array<{ cnt: number }>>`
+        SELECT COUNT(*)::int AS cnt
+        FROM billo_rate_limit
+        WHERE "key" >= ${prefix} AND "key" < ${upperBound}
+          AND window_start > ${staleBefore}
+      `;
+      const activeReservations = activeRows[0]?.cnt ?? 0;
+      const remainingUses = inv.max_uses - inv.use_count;
+      if (activeReservations >= remainingUses) {
+        return { allowed: false };
+      }
+
+      await tx.billoRateLimit.create({
+        data: {
+          key: `${prefix}${reservationId}`,
+          windowStart: now,
+          count: 1,
+        },
+      });
+
+      return { allowed: true, reservationId, invitationId: inv.id };
+    });
+  }
+
+  async releaseInviteSlot(invitationId: string, reservationId: string): Promise<void> {
+    await this.db.billoRateLimit.deleteMany({
+      where: { key: `invite-reg:${invitationId}:${reservationId}` },
+    });
+  }
+
+  async bindInviteSlotToUser(
+    invitationId: string,
+    reservationId: string,
+    userId: string,
+  ): Promise<void> {
+    const pendingKey = `invite-reg:${invitationId}:${reservationId}`;
+    const userKey = `invite-reg:${invitationId}:user:${userId}`;
+    await this.db.$transaction(async (tx) => {
+      const existing = await tx.billoRateLimit.findUnique({
+        where: { key: pendingKey },
+        select: { windowStart: true },
+      });
+      if (!existing) {
+        return;
+      }
+      await tx.billoRateLimit.deleteMany({
+        where: { key: { in: [pendingKey, userKey] } },
+      });
+      await tx.billoRateLimit.create({
+        data: {
+          key: userKey,
+          windowStart: existing.windowStart,
+          count: 1,
+        },
+      });
+    });
   }
 
   async hasAnyUser(): Promise<boolean> {
@@ -31,35 +189,21 @@ export class PostgresRegistrationGate implements RegistrationGatePort {
     return first !== null;
   }
 
-  async withBootstrapLock<T>(
-    now: Date,
-    fn: (isFirstUserLocked: boolean) => Promise<T>,
-  ): Promise<T> {
-    const staleBefore = new Date(now.getTime() - BOOTSTRAP_LOCK_TTL_MS);
-    const claimed = await this.db.$queryRaw<Array<{ key: string }>>`
-      INSERT INTO billo_rate_limit ("key", window_start, count)
-      VALUES (${BOOTSTRAP_LOCK_KEY}, ${now}, 1)
-      ON CONFLICT ("key") DO UPDATE
-        SET window_start = ${now},
-            count = 1
-        WHERE billo_rate_limit.window_start < ${staleBefore}
-      RETURNING "key"
-    `;
-
-    if (claimed.length === 0) {
-      return fn(false);
-    }
-
-    try {
-      const userCount = await this.db.user.count();
-      return await fn(userCount === 0);
-    } finally {
-      await this.db.billoRateLimit.deleteMany({
-        where: {
-          key: BOOTSTRAP_LOCK_KEY,
-          windowStart: now,
-        },
-      });
-    }
+  /**
+   * Acquires a PostgreSQL transaction-level advisory lock for the entire duration of
+   * first-account user creation, avoiding wall-clock TTL expiry and Node.js clock skew.
+   */
+  async withBootstrapLock<T>(fn: (isFirstUserLocked: boolean) => Promise<T>): Promise<T> {
+    return this.db.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('billo:bootstrap:lock'))`;
+        const userCount = await tx.user.count();
+        const result = await fn(userCount === 0);
+        // Assert transaction remained active across Better Auth's separate pooled DB calls.
+        await tx.$executeRaw`SELECT 1`;
+        return result;
+      },
+      { maxWait: BOOTSTRAP_LOCK_MAX_WAIT_MS, timeout: this.bootstrapLockTimeoutMs },
+    );
   }
 }

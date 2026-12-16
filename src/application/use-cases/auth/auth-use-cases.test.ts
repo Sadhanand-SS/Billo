@@ -1,5 +1,9 @@
 import crypto from 'node:crypto';
 import { describe, expect, it } from 'vitest';
+import { createRegisterUserUseCase } from './register-user';
+import { createSignInUserUseCase } from './sign-in-user';
+import { createSignOutUseCase } from './sign-out-user';
+
 import type {
   AuthProviderPort,
   AuthSession,
@@ -14,11 +18,8 @@ import type {
 } from '@/application/ports/auth';
 import { createConsumePasswordResetUseCase } from './consume-password-reset';
 import { createIssuePasswordResetLinkUseCase } from './issue-password-reset-link';
-import { createRegisterUserUseCase } from './register-user';
-import { createSignInUserUseCase } from './sign-in-user';
-import { createSignOutUseCase } from './sign-out-user';
 
-function createTestHarness(ownerEmail = 'owner@billo.test') {
+function createTestHarness(ownerEmail: string | undefined | (() => string | undefined) = 'owner@billo.test') {
   const users = new Map<string, { id: string; name: string; email: string; passwordHash: string }>();
   const verifications = new Map<string, { userId: string; expiresAt: Date }>();
   const activeSessions = new Map<string, AuthSession>();
@@ -164,26 +165,49 @@ function createTestHarness(ownerEmail = 'owner@billo.test') {
     },
   };
 
-  const validTokenHashes = new Set<string>();
-  let bootstrapBusy = false;
+  const validTokenHashes = new Map<string, { maxUses: number; reservations: Map<string, Date> }>();
+  let bootstrapQueue: Promise<unknown> = Promise.resolve();
 
   const registrationGate: RegistrationGatePort = {
-    async isValidInviteTokenHash(tokenHash) {
-      return validTokenHashes.has(tokenHash);
+    async isValidInviteTokenHash(tokenHash, now) {
+      const inv = validTokenHashes.get(tokenHash);
+      if (!inv) return false;
+      const cutoff = now.getTime() - 15 * 60 * 1000;
+      const active = [...inv.reservations.values()].filter((ts) => ts.getTime() > cutoff).length;
+      return active < inv.maxUses;
+    },
+    async reserveInviteSlot(tokenHash, reservationId, now) {
+      const inv = validTokenHashes.get(tokenHash);
+      if (!inv) return { allowed: false };
+      const cutoff = now.getTime() - 15 * 60 * 1000;
+      for (const [k, ts] of inv.reservations.entries()) {
+        if (ts.getTime() <= cutoff) inv.reservations.delete(k);
+      }
+      if (inv.reservations.size >= inv.maxUses) return { allowed: false };
+      inv.reservations.set(reservationId, now);
+      return { allowed: true, reservationId, invitationId: tokenHash };
+    },
+    async releaseInviteSlot(invitationId, reservationId) {
+      validTokenHashes.get(invitationId)?.reservations.delete(reservationId);
+    },
+    async bindInviteSlotToUser(invitationId, reservationId, userId) {
+      const inv = validTokenHashes.get(invitationId);
+      const ts = inv?.reservations.get(reservationId);
+      if (inv && ts) {
+        inv.reservations.delete(reservationId);
+        inv.reservations.set(`user:${userId}`, ts);
+      }
     },
     async hasAnyUser() {
       return users.size > 0;
     },
-    async withBootstrapLock(_now, fn) {
-      if (bootstrapBusy) {
-        return fn(false);
-      }
-      bootstrapBusy = true;
-      try {
-        return await fn(users.size === 0);
-      } finally {
-        bootstrapBusy = false;
-      }
+    async withBootstrapLock<T>(fn: (isFirstUserLocked: boolean) => Promise<T>): Promise<T> {
+      const run = bootstrapQueue.then(() => fn(users.size === 0));
+      bootstrapQueue = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
     },
   };
 
@@ -193,8 +217,17 @@ function createTestHarness(ownerEmail = 'owner@billo.test') {
     activeSessions,
     logs,
     clock,
-    seedValidInviteToken: (rawToken: string) => {
-      validTokenHashes.add(tokenCrypto.sha256Hex(rawToken));
+    authProvider,
+    rateLimiter,
+    registrationGate,
+    tokenCrypto,
+    ids,
+    logger,
+    seedValidInviteToken: (rawToken: string, maxUses = 5) => {
+      validTokenHashes.set(tokenCrypto.sha256Hex(rawToken), {
+        maxUses,
+        reservations: new Map(),
+      });
     },
     registerUser: createRegisterUserUseCase({
       authProvider,
@@ -419,5 +452,140 @@ describe('Auth use cases (FR-AUTH-1..10, DR-001, DR-002)', () => {
       headers: new Headers(),
     });
     expect(viaNextPath.ok).toBe(true);
+  });
+
+  it('caps unaccepted single-use invite registrations, releases failed reservations, and expires abandoned ones', async () => {
+    const h = createTestHarness();
+    await h.registerUser({
+      name: 'Owner',
+      email: 'owner@billo.test',
+      password: 'owner-password-123',
+      clientIp: '1.1.1.1',
+      headers: new Headers(),
+    });
+
+    const oneUse = 'one_use_invite_token_1234567890';
+    h.seedValidInviteToken(oneUse, 1);
+
+    // Failed registration (duplicate email) immediately releases the reservation
+    const dupRes = await h.registerUser({
+      name: 'Dup',
+      email: 'owner@billo.test',
+      password: 'valid-password-123',
+      inviteToken: oneUse,
+      clientIp: '1.1.1.2',
+      headers: new Headers(),
+    });
+    expect(dupRes).toMatchObject({ ok: false, code: 'VALIDATION_FAILED' });
+
+    // Next invitee can immediately register using the freed slot
+    const firstInvited = await h.registerUser({
+      name: 'First Invited',
+      email: 'first-invited@billo.test',
+      password: 'valid-password-123',
+      inviteToken: oneUse,
+      clientIp: '1.1.1.3',
+      headers: new Headers(),
+    });
+    expect(firstInvited.ok).toBe(true);
+
+    // Second invitee blocked while reservation is active
+    const secondBlocked = await h.registerUser({
+      name: 'Second Blocked',
+      email: 'second-blocked@billo.test',
+      password: 'valid-password-123',
+      inviteToken: oneUse,
+      clientIp: '1.1.1.4',
+      headers: new Headers(),
+    });
+    expect(secondBlocked).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+
+    // After 16 minutes, abandoned reservation expires cleanly so another user can register
+    h.clock.advanceMs(16 * 60 * 1000);
+    const afterExpiry = await h.registerUser({
+      name: 'Replacement Friend',
+      email: 'replacement@billo.test',
+      password: 'valid-password-123',
+      inviteToken: oneUse,
+      clientIp: '1.1.1.5',
+      headers: new Headers(),
+    });
+    expect(afterExpiry.ok).toBe(true);
+  });
+
+  it('propagates RATE_LIMITED cleanly from AuthProviderPort and releases invite reservation', async () => {
+    const h = createTestHarness();
+    const rateLimitedProvider: AuthProviderPort = {
+      ...h.authProvider,
+      async signUpWithEmail() {
+        return { ok: false, reason: 'RATE_LIMITED', message: 'Too many requests' };
+      },
+    };
+    const rateRegister = createRegisterUserUseCase({
+      authProvider: rateLimitedProvider,
+      rateLimiter: h.rateLimiter,
+      registrationGate: h.registrationGate,
+      tokenCrypto: h.tokenCrypto,
+      clock: h.clock,
+      ids: h.ids,
+      logger: h.logger,
+    });
+    const ucRes = await rateRegister({
+      name: 'User',
+      email: 'rate@billo.test',
+      password: 'password-123456',
+      clientIp: '1.1.1.1',
+      headers: new Headers(),
+    });
+    expect(ucRes).toMatchObject({ ok: false, code: 'RATE_LIMITED' });
+  });
+
+  it('tracks BILLO_OWNER_EMAIL dynamically when getter changes or fails closed when unset', async () => {
+    let dynamicOwnerEmail: string | undefined = undefined;
+    const h = createTestHarness(() => dynamicOwnerEmail);
+    const inviteToken = 'invite_token_owner_1234567890';
+    h.seedValidInviteToken(inviteToken);
+
+    await h.registerUser({
+      name: 'Owner',
+      email: 'real-owner@billo.test',
+      password: 'owner-password-123',
+      clientIp: '1.1.1.1',
+      headers: new Headers(),
+    });
+    await h.registerUser({
+      name: 'Friend',
+      email: 'friend@billo.test',
+      password: 'friend-password-123',
+      inviteToken,
+      clientIp: '1.1.1.2',
+      headers: new Headers(),
+    });
+
+    // Unset BILLO_OWNER_EMAIL fails closed
+    const unsetRes = await h.issueReset({
+      targetEmail: 'friend@billo.test',
+      clientIp: '1.1.1.1',
+      headers: new Headers({ 'x-session-id': 'sess-user-1' }),
+    });
+    expect(unsetRes).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+
+    // Misconfigured to wrong email denies real-owner
+    dynamicOwnerEmail = 'wrong@billo.test';
+    const wrongOwnerRes = await h.issueReset({
+      targetEmail: 'friend@billo.test',
+      clientIp: '1.1.1.1',
+      headers: new Headers({ 'x-session-id': 'sess-user-1' }),
+    });
+    expect(wrongOwnerRes).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+
+    // Updating dynamic env to real-owner succeeds without recreating use case
+    dynamicOwnerEmail = 'REAL-OWNER@billo.test';
+    const validRes = await h.issueReset({
+      targetEmail: 'friend@billo.test',
+      clientIp: '1.1.1.1',
+      headers: new Headers({ 'x-session-id': 'sess-user-1' }),
+    });
+    expect(validRes.ok).toBe(true);
   });
 });

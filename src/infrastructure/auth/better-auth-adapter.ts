@@ -45,6 +45,9 @@ export class BetterAuthAdapter implements AuthProviderPort {
     } catch (error) {
       if (error instanceof APIError) {
         const message = error.message || 'Could not create account.';
+        if (error.statusCode === 429) {
+          return { ok: false, reason: 'RATE_LIMITED', message };
+        }
         if (
           error.statusCode === 422 ||
           message.toLowerCase().includes('already exists') ||

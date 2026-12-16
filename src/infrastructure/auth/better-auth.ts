@@ -30,27 +30,18 @@ export function createBetterAuth(db: PrismaClient = prisma) {
     },
     advanced: {
       useSecureCookies: isHttpsDeployment,
+      ipAddress: {
+        ipAddressHeaders: ['x-vercel-forwarded-for', 'x-forwarded-for', 'x-real-ip'],
+      },
       defaultCookieAttributes: {
         httpOnly: true,
         sameSite: 'lax',
         path: '/',
       },
     },
+    // PostgresRateLimiter enforces all Billo auth rate limits as the single authority.
     rateLimit: {
-      enabled: true,
-      storage: 'database',
-      window: 900,
-      max: 100,
-      customRules: {
-        '/sign-in/email': {
-          window: 900,
-          max: 20,
-        },
-        '/sign-up/email': {
-          window: 3600,
-          max: 5,
-        },
-      },
+      enabled: false,
     },
     plugins: [nextCookies()],
   });

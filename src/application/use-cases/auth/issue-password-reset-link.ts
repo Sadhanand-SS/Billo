@@ -20,7 +20,7 @@ export type IssuePasswordResetLinkDeps = {
   clock: ClockPort;
   ids: IdGeneratorPort;
   logger: LoggerPort;
-  ownerEmail: string | undefined;
+  ownerEmail: string | undefined | (() => string | undefined);
 };
 
 export type IssuePasswordResetLinkInput = {
@@ -57,7 +57,9 @@ export function createIssuePasswordResetLinkUseCase(deps: IssuePasswordResetLink
       return fail('UNAUTHENTICATED', 'Sign in first.');
     }
 
-    if (!isOwnerEmail(session.user.email, deps.ownerEmail)) {
+    const configuredOwnerEmail =
+      typeof deps.ownerEmail === 'function' ? deps.ownerEmail() : deps.ownerEmail;
+    if (!isOwnerEmail(session.user.email, configuredOwnerEmail)) {
       deps.logger.info({
         requestId,
         userId: session.user.id,

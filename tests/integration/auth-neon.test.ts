@@ -118,7 +118,7 @@ describe.skipIf(!runIntegration)('PostgreSQL Auth integration', () => {
         tokenHash,
         createdBy: inviterId,
         expiresAt: new Date(Date.now() + 86_400_000),
-        maxUses: 1,
+        maxUses: 2,
       },
     });
     ephemeralInviteId = invRow.id;

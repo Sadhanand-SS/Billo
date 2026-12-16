@@ -61,7 +61,7 @@ export const authUseCases = {
     clock,
     ids,
     logger,
-    ownerEmail: process.env.BILLO_OWNER_EMAIL,
+    ownerEmail: () => process.env.BILLO_OWNER_EMAIL,
   }),
   consumePasswordReset: createConsumePasswordResetUseCase({
     passwordResetRepo,
@@ -119,9 +119,14 @@ export async function getSignUpPageGate(nextPath: string | undefined): Promise<{
 
 const nextAuthHandlers = toNextJsHandler(auth.handler);
 
+const ALLOWED_AUTH_GETS = new Set(['/api/auth/get-session', '/api/auth/ok']);
 const ALLOWED_AUTH_POSTS = new Set(['/api/auth/sign-out']);
 
 export async function handleAuthGet(request: Request): Promise<Response> {
+  const { pathname } = new URL(request.url);
+  if (!ALLOWED_AUTH_GETS.has(pathname)) {
+    return new Response(null, { status: 404 });
+  }
   return nextAuthHandlers.GET(request);
 }
 

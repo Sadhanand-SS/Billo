@@ -15,7 +15,11 @@ export type AuthSession = {
 
 export type SignUpProviderResult =
   | { ok: true; user: AuthUser }
-  | { ok: false; reason: 'EMAIL_EXISTS' | 'INVALID_INPUT' | 'UNKNOWN'; message: string };
+  | {
+      ok: false;
+      reason: 'EMAIL_EXISTS' | 'INVALID_INPUT' | 'RATE_LIMITED' | 'UNKNOWN';
+      message: string;
+    };
 
 export type SignInProviderResult =
   | { ok: true; user: AuthUser }
@@ -90,8 +94,23 @@ export interface LoggerPort {
   error(entry: LogEntry): void;
 }
 
+export type InviteReservationResult =
+  | { allowed: true; reservationId: string; invitationId: string }
+  | { allowed: false };
+
 export interface RegistrationGatePort {
   isValidInviteTokenHash(tokenHash: string, now: Date): Promise<boolean>;
+  reserveInviteSlot(
+    tokenHash: string,
+    reservationId: string,
+    now: Date,
+  ): Promise<InviteReservationResult>;
+  releaseInviteSlot(invitationId: string, reservationId: string): Promise<void>;
+  bindInviteSlotToUser(
+    invitationId: string,
+    reservationId: string,
+    userId: string,
+  ): Promise<void>;
   hasAnyUser(): Promise<boolean>;
-  withBootstrapLock<T>(now: Date, fn: (isFirstUserLocked: boolean) => Promise<T>): Promise<T>;
+  withBootstrapLock<T>(fn: (isFirstUserLocked: boolean) => Promise<T>): Promise<T>;
 }

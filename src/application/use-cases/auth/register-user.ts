@@ -62,11 +62,9 @@ export function createRegisterUserUseCase(deps: RegisterUserDeps) {
     const explicitToken = typeof input.inviteToken === 'string' ? input.inviteToken.trim() : '';
     const rawInviteToken =
       explicitToken.length >= 16 ? explicitToken : extractInviteTokenFromNextPath(input.nextPath);
-    const hasValidInvitation = rawInviteToken
-      ? await deps.registrationGate.isValidInviteTokenHash(
-          deps.tokenCrypto.sha256Hex(rawInviteToken),
-          now,
-        )
+    const tokenHash = rawInviteToken ? deps.tokenCrypto.sha256Hex(rawInviteToken) : null;
+    const hasValidInvitation = tokenHash
+      ? await deps.registrationGate.isValidInviteTokenHash(tokenHash, now)
       : false;
 
     if (!hasValidInvitation) {
@@ -94,7 +92,7 @@ export function createRegisterUserUseCase(deps: RegisterUserDeps) {
       return fail('VALIDATION_FAILED', pwCheck.reason, { password: pwCheck.reason });
     }
 
-    const executeSignUp = async () => {
+    const executeSignUp = async (): Promise<ActionResult<RegisterUserOutput>> => {
       const result = await deps.authProvider.signUpWithEmail({
         name,
         email,
@@ -103,6 +101,10 @@ export function createRegisterUserUseCase(deps: RegisterUserDeps) {
       });
 
       if (!result.ok) {
+        if (result.reason === 'RATE_LIMITED') {
+          deps.logger.info({ requestId, action: 'AUTH_REGISTER', outcome: 'rejected', errorCode: 'RATE_LIMITED' });
+          return fail('RATE_LIMITED', 'Too many sign-up attempts. Try again later.');
+        }
         if (result.reason === 'EMAIL_EXISTS') {
           deps.logger.info({ requestId, action: 'AUTH_REGISTER', outcome: 'rejected', errorCode: 'VALIDATION_FAILED' });
           return fail('VALIDATION_FAILED', 'An account with this email already exists.', {
@@ -121,17 +123,48 @@ export function createRegisterUserUseCase(deps: RegisterUserDeps) {
       });
     };
 
-    if (hasValidInvitation) {
+    if (hasValidInvitation && tokenHash) {
       const decision = canRegister({ hasValidInvitation: true, isFirstUser: false });
       if (!decision.allowed) {
         deps.logger.info({ requestId, action: 'AUTH_REGISTER', outcome: 'rejected', errorCode: 'FORBIDDEN' });
         return fail(decision.code, decision.reason);
       }
-      return executeSignUp();
+
+      const reservation = await deps.registrationGate.reserveInviteSlot(tokenHash, requestId, now);
+      if (!reservation.allowed) {
+        deps.logger.info({ requestId, action: 'AUTH_REGISTER', outcome: 'rejected', errorCode: 'FORBIDDEN' });
+        return fail(
+          'FORBIDDEN',
+          'This invitation link is no longer valid or its spots are already reserved.',
+        );
+      }
+
+      try {
+        const outcome = await executeSignUp();
+        if (!outcome.ok) {
+          await deps.registrationGate.releaseInviteSlot(
+            reservation.invitationId,
+            reservation.reservationId,
+          );
+          return outcome;
+        }
+        await deps.registrationGate.bindInviteSlotToUser(
+          reservation.invitationId,
+          reservation.reservationId,
+          outcome.data.userId,
+        );
+        return outcome;
+      } catch (err) {
+        await deps.registrationGate.releaseInviteSlot(
+          reservation.invitationId,
+          reservation.reservationId,
+        );
+        throw err;
+      }
     }
 
-    // First-account bootstrap: serialize concurrent callers atomically in DB before signing up
-    return deps.registrationGate.withBootstrapLock(now, async (isFirstUserLocked) => {
+    // First-account bootstrap: serialize concurrent callers under a PostgreSQL transaction advisory lock
+    return deps.registrationGate.withBootstrapLock(async (isFirstUserLocked) => {
       const decision = canRegister({
         hasValidInvitation: false,
         isFirstUser: isFirstUserLocked,

@@ -12,6 +12,7 @@ import {
   canRevokeInvitation,
   requireActiveMember,
 } from '@/domain/policies/group-policies';
+import { inviteReservationRange } from '@/infrastructure/auth/registration-gate';
 import { prisma } from '@/infrastructure/db/prisma';
 
 function toSnapshot(row: {
@@ -151,6 +152,12 @@ export class PrismaInvitationRepository implements InvitationRepositoryPort {
         },
       });
 
+      const { prefix, upperBound } = inviteReservationRange(invitation.id);
+      await tx.$executeRaw`
+        DELETE FROM billo_rate_limit
+        WHERE "key" >= ${prefix} AND "key" < ${upperBound}
+      `;
+
       await tx.auditEvent.create({
         data: {
           groupId: input.groupId,
@@ -203,25 +210,25 @@ export class PrismaInvitationRepository implements InvitationRepositoryPort {
     now: Date;
   }): Promise<ActionResult<{ groupId: string; groupName: string }>> {
     return prisma.$transaction(async (tx) => {
-      const inv = await tx.invitation.findUnique({
+      const invHead = await tx.invitation.findUnique({
         where: { tokenHash: input.tokenHash },
-        include: {
-          group: { select: { id: true, name: true, archivedAt: true } },
-        },
+        select: { id: true, groupId: true },
       });
 
-      if (!inv) {
+      if (!invHead) {
         return fail(
           'INVITATION_INVALID',
           'This invitation link is invalid, expired, or has been revoked.',
         );
       }
 
-      // Lock group row to serialize membership and archive changes
-      const lockedGroups = await tx.$queryRaw<Array<{ id: string; archived_at: Date | null }>>`
-        SELECT id, archived_at
+      // Lock group row before invitation row to serialize membership, archive, and revocation changes
+      const lockedGroups = await tx.$queryRaw<
+        Array<{ id: string; name: string; archived_at: Date | null }>
+      >`
+        SELECT id, name, archived_at
         FROM expense_group
-        WHERE id = ${inv.groupId}::uuid
+        WHERE id = ${invHead.groupId}::uuid
         FOR UPDATE
       `;
       const lockedGroup = lockedGroups[0];
@@ -229,16 +236,38 @@ export class PrismaInvitationRepository implements InvitationRepositoryPort {
         return fail('INVITATION_INVALID', 'This invitation link is no longer valid.');
       }
 
+      const lockedInvRows = await tx.$queryRaw<
+        Array<{
+          id: string;
+          expires_at: Date;
+          max_uses: number;
+          use_count: number;
+          revoked_at: Date | null;
+        }>
+      >`
+        SELECT id, expires_at, max_uses, use_count, revoked_at
+        FROM invitation
+        WHERE id = ${invHead.id}::uuid
+        FOR UPDATE
+      `;
+      const inv = lockedInvRows[0];
+      if (!inv) {
+        return fail(
+          'INVITATION_INVALID',
+          'This invitation link is invalid, expired, or has been revoked.',
+        );
+      }
+
       const existingRow = await tx.groupMember.findUnique({
-        where: { groupId_userId: { groupId: inv.groupId, userId: input.actorUserId } },
+        where: { groupId_userId: { groupId: lockedGroup.id, userId: input.actorUserId } },
       });
 
       const validation = validateAcceptInvitation(
         {
-          expiresAt: inv.expiresAt,
-          maxUses: inv.maxUses,
-          useCount: inv.useCount,
-          revokedAt: inv.revokedAt,
+          expiresAt: inv.expires_at,
+          maxUses: inv.max_uses,
+          useCount: inv.use_count,
+          revokedAt: inv.revoked_at,
           groupArchivedAt: lockedGroup.archived_at,
         },
         existingRow ? toSnapshot(existingRow) : null,
@@ -249,17 +278,20 @@ export class PrismaInvitationRepository implements InvitationRepositoryPort {
       }
 
       // §12.5 Atomic conditional update prevents over-acceptance races on capped links
-      const claimed = await tx.$queryRaw<Array<{ id: string }>>`
+      const claimed = await tx.$queryRaw<
+        Array<{ id: string; use_count: number; max_uses: number }>
+      >`
         UPDATE invitation
         SET use_count = use_count + 1
         WHERE id = ${inv.id}::uuid
           AND revoked_at IS NULL
           AND expires_at > ${input.now}
           AND use_count < max_uses
-        RETURNING id
+        RETURNING id, use_count, max_uses
       `;
 
-      if (claimed.length === 0) {
+      const claimedRow = claimed[0];
+      if (!claimedRow) {
         const latest = await tx.invitation.findUnique({ where: { id: inv.id } });
         if (latest && latest.useCount >= latest.maxUses) {
           return fail(
@@ -273,11 +305,24 @@ export class PrismaInvitationRepository implements InvitationRepositoryPort {
         );
       }
 
+      // Release this user's pending registration reservation (or clear all once exhausted)
+      if (claimedRow.use_count >= claimedRow.max_uses) {
+        const { prefix, upperBound } = inviteReservationRange(inv.id);
+        await tx.$executeRaw`
+          DELETE FROM billo_rate_limit
+          WHERE "key" >= ${prefix} AND "key" < ${upperBound}
+        `;
+      } else {
+        await tx.billoRateLimit.deleteMany({
+          where: { key: `invite-reg:${inv.id}:user:${input.actorUserId}` },
+        });
+      }
+
       // A-12: Create new ACTIVE membership or reactivate a former LEFT / REMOVED membership
       await tx.groupMember.upsert({
-        where: { groupId_userId: { groupId: inv.groupId, userId: input.actorUserId } },
+        where: { groupId_userId: { groupId: lockedGroup.id, userId: input.actorUserId } },
         create: {
-          groupId: inv.groupId,
+          groupId: lockedGroup.id,
           userId: input.actorUserId,
           role: 'MEMBER',
           status: 'ACTIVE',
@@ -310,7 +355,7 @@ export class PrismaInvitationRepository implements InvitationRepositoryPort {
 
       await tx.auditEvent.create({
         data: {
-          groupId: inv.groupId,
+          groupId: lockedGroup.id,
           actorUserId: input.actorUserId,
           action: 'MEMBER_JOINED',
           entityType: 'MEMBER',
@@ -321,7 +366,7 @@ export class PrismaInvitationRepository implements InvitationRepositoryPort {
         },
       });
 
-      return ok({ groupId: inv.group.id, groupName: inv.group.name });
+      return ok({ groupId: lockedGroup.id, groupName: lockedGroup.name });
     });
   }
 
@@ -332,9 +377,49 @@ export class PrismaInvitationRepository implements InvitationRepositoryPort {
     now: Date;
   }): Promise<ActionResult<{ declined: true }>> {
     return prisma.$transaction(async (tx) => {
-      const inv = await tx.invitation.findUnique({
+      const invHead = await tx.invitation.findUnique({
         where: { tokenHash: input.tokenHash },
+        select: { id: true, groupId: true },
       });
+      if (!invHead) {
+        return fail(
+          'INVITATION_INVALID',
+          'This invitation link is invalid, expired, or has been revoked.',
+        );
+      }
+
+      const lockedGroups = await tx.$queryRaw<Array<{ id: string; archived_at: Date | null }>>`
+        SELECT id, archived_at
+        FROM expense_group
+        WHERE id = ${invHead.groupId}::uuid
+        FOR UPDATE
+      `;
+      const lockedGroup = lockedGroups[0];
+      if (!lockedGroup) {
+        return fail('INVITATION_INVALID', 'This invitation link is no longer valid.');
+      }
+      if (lockedGroup.archived_at !== null) {
+        return fail(
+          'GROUP_ARCHIVED',
+          'This group is archived and cannot accept invitation responses right now.',
+        );
+      }
+
+      const lockedInvRows = await tx.$queryRaw<
+        Array<{
+          id: string;
+          expires_at: Date;
+          max_uses: number;
+          use_count: number;
+          revoked_at: Date | null;
+        }>
+      >`
+        SELECT id, expires_at, max_uses, use_count, revoked_at
+        FROM invitation
+        WHERE id = ${invHead.id}::uuid
+        FOR UPDATE
+      `;
+      const inv = lockedInvRows[0];
       if (!inv) {
         return fail(
           'INVITATION_INVALID',
@@ -342,7 +427,15 @@ export class PrismaInvitationRepository implements InvitationRepositoryPort {
         );
       }
 
-      const state = deriveInvitationState(inv, input.now);
+      const state = deriveInvitationState(
+        {
+          expiresAt: inv.expires_at,
+          maxUses: inv.max_uses,
+          useCount: inv.use_count,
+          revokedAt: inv.revoked_at,
+        },
+        input.now,
+      );
       if (state === 'EXHAUSTED') {
         return fail(
           'INVITATION_EXHAUSTED',
@@ -374,7 +467,7 @@ export class PrismaInvitationRepository implements InvitationRepositoryPort {
 
       await tx.auditEvent.create({
         data: {
-          groupId: inv.groupId,
+          groupId: lockedGroup.id,
           actorUserId: input.actorUserId,
           action: 'INVITATION_DECLINED',
           entityType: 'INVITATION',

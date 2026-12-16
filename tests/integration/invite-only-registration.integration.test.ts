@@ -3,11 +3,16 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { PrismaClient } from '@prisma/client';
 import { afterAll, describe, expect, it } from 'vitest';
+import type { AuthProviderPort } from '@/application/ports/auth';
 import { createRegisterUserUseCase } from '@/application/use-cases/auth/register-user';
 import { createSignInUserUseCase } from '@/application/use-cases/auth/sign-in-user';
-import { handleAuthPost } from '@/composition/auth';
+import { handleAuthGet, handleAuthPost, isConfiguredOwner } from '@/composition/auth';
+import { createIssuePasswordResetLinkUseCase } from '@/application/use-cases/auth/issue-password-reset-link';
 import { createBetterAuth } from '@/infrastructure/auth/better-auth';
-import { BetterAuthAdapter } from '@/infrastructure/auth/better-auth-adapter';
+import {
+  BetterAuthAdapter,
+  PrismaPasswordResetRepository,
+} from '@/infrastructure/auth/better-auth-adapter';
 import { PostgresRateLimiter } from '@/infrastructure/auth/rate-limiter';
 import { PostgresRegistrationGate } from '@/infrastructure/auth/registration-gate';
 import { NodeTokenCrypto } from '@/infrastructure/crypto/node-crypto';
@@ -25,15 +30,37 @@ import { resolveIntegrationTestDatabaseUrl } from './test-db-guard';
 const NOW = new Date('2026-12-16T10:00:00Z');
 const silentLogger = { info() {}, error() {} };
 
-function buildUseCasesForClient(db: PrismaClient) {
+function wrapAuthProvider(
+  base: AuthProviderPort,
+  overrides: Partial<AuthProviderPort>,
+): AuthProviderPort {
+  return {
+    signUpWithEmail: (i) => base.signUpWithEmail(i),
+    signInWithEmail: (i) => base.signInWithEmail(i),
+    signOutCurrent: (h) => base.signOutCurrent(h),
+    revokeAllSessions: (h) => base.revokeAllSessions(h),
+    getSession: (h) => base.getSession(h),
+    ...overrides,
+  };
+}
+
+function buildUseCasesForClient(
+  db: PrismaClient,
+  options?: { bootstrapLockTimeoutMs?: number },
+) {
   const tokenCrypto = new NodeTokenCrypto();
   const rateLimiter = new PostgresRateLimiter(db);
-  const registrationGate = new PostgresRegistrationGate(db);
-  const authProvider = new BetterAuthAdapter(createBetterAuth(db));
+  const registrationGate = new PostgresRegistrationGate(db, options);
+  const betterAuth = createBetterAuth(db);
+  const authProvider = new BetterAuthAdapter(betterAuth);
   const clock = new SystemClock();
   const ids = new UuidGenerator();
 
   return {
+    betterAuth,
+    authProvider,
+    rateLimiter,
+    registrationGate,
     registerUser: createRegisterUserUseCase({
       authProvider,
       rateLimiter,
@@ -271,6 +298,376 @@ describe('DR-010 Invite-only registration, RC-14 auth endpoint closure, and conc
       }),
     );
     expect(signOutAllowed.status).not.toBe(404);
+
+    // Finding 3.3: GET endpoints strictly allow-listed (/get-session, /ok)
+    const getSessionOk = await handleAuthGet(
+      new Request('http://localhost:3000/api/auth/get-session', { method: 'GET' }),
+    );
+    expect(getSessionOk.status).toBe(200);
+
+    const okHealth = await handleAuthGet(
+      new Request('http://localhost:3000/api/auth/ok', { method: 'GET' }),
+    );
+    expect(okHealth.status).toBe(200);
+
+    for (const blockedGet of [
+      '/api/auth/list-sessions',
+      '/api/auth/verify-email',
+      '/api/auth/reset-password/some-token',
+    ]) {
+      const blockedRes = await handleAuthGet(
+        new Request(`http://localhost:3000${blockedGet}`, { method: 'GET' }),
+      );
+      expect(blockedRes.status).toBe(404);
+    }
+  });
+
+  it('caps unaccepted invitation registrations, handles abandonment/failure, and enforces lifecycle on accept/decline against PostgreSQL', async () => {
+    const { groupId, owner } = await seedGroupWithMembers(['CapOwner']);
+    const tokenCrypto = new NodeTokenCrypto();
+    const rateLimiter = new PostgresRateLimiter(prisma);
+    const registrationGate = new PostgresRegistrationGate(prisma);
+    const authProvider = new BetterAuthAdapter(createBetterAuth(prisma));
+    const ids = new UuidGenerator();
+    let mutableNow = new Date();
+    let ipSeq = 40;
+    const nextIp = () => `203.0.113.${++ipSeq}`;
+
+    const mutableClockRegister = createRegisterUserUseCase({
+      authProvider,
+      rateLimiter,
+      registrationGate,
+      tokenCrypto,
+      clock: { now: () => mutableNow },
+      ids,
+      logger: silentLogger,
+    });
+
+    // 1. Concurrent maxUses=1 registrations allow only 1 unaccepted account
+    const oneUseRaw = tokenCrypto.generateOpaqueToken();
+    const oneUseHash = tokenCrypto.sha256Hex(oneUseRaw);
+    await testRepos.invitations.createInvitation({
+      groupId,
+      actorUserId: owner.id,
+      tokenHash: oneUseHash,
+      expiresAt: new Date(mutableNow.getTime() + 86_400_000),
+      maxUses: 1,
+      inviteeEmail: null,
+      requestId: uuid(),
+      now: mutableNow,
+    });
+
+    const [capA, capB] = await Promise.all([
+      mutableClockRegister({
+        name: 'Cap Racer A',
+        email: `cap-a-${uuid()}@billo.test`,
+        password: 'valid-password-123',
+        inviteToken: oneUseRaw,
+        clientIp: nextIp(),
+        headers: new Headers(),
+      }),
+      mutableClockRegister({
+        name: 'Cap Racer B',
+        email: `cap-b-${uuid()}@billo.test`,
+        password: 'valid-password-123',
+        inviteToken: oneUseRaw,
+        clientIp: nextIp(),
+        headers: new Headers(),
+      }),
+    ]);
+    expect([capA, capB].filter((r) => r.ok)).toHaveLength(1);
+    const capFail = [capA, capB].find((r) => !r.ok);
+    expect(capFail).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+
+    const invAfterCap = await prisma.invitation.findUnique({ where: { tokenHash: oneUseHash } });
+    expect(invAfterCap?.useCount).toBe(0);
+
+    // 2. Abandoned registration expires after 15 minutes so a replacement invitee can register
+    mutableNow = new Date(mutableNow.getTime() + 16 * 60 * 1000);
+    const afterAbandon = await mutableClockRegister({
+      name: 'Replacement Friend',
+      email: `replace-${uuid()}@billo.test`,
+      password: 'valid-password-123',
+      inviteToken: oneUseRaw,
+      clientIp: nextIp(),
+      headers: new Headers(),
+    });
+    expect(afterAbandon.ok).toBe(true);
+
+    // 3. Concurrent registration vs existing-user acceptance on a fresh maxUses=1 invite
+    const raceRaw = tokenCrypto.generateOpaqueToken();
+    const raceHash = tokenCrypto.sha256Hex(raceRaw);
+    await testRepos.invitations.createInvitation({
+      groupId,
+      actorUserId: owner.id,
+      tokenHash: raceHash,
+      expiresAt: new Date(mutableNow.getTime() + 86_400_000),
+      maxUses: 1,
+      inviteeEmail: null,
+      requestId: uuid(),
+      now: mutableNow,
+    });
+    const existingFriend = await seedUser('ExistingFriend');
+
+    const [regRace, acceptRace] = await Promise.all([
+      mutableClockRegister({
+        name: 'Concurrent Registrant',
+        email: `con-reg-${uuid()}@billo.test`,
+        password: 'valid-password-123',
+        inviteToken: raceRaw,
+        clientIp: nextIp(),
+        headers: new Headers(),
+      }),
+      testRepos.invitations.acceptInvitation({
+        tokenHash: raceHash,
+        actorUserId: existingFriend.id,
+        requestId: uuid(),
+        now: mutableNow,
+      }),
+    ]);
+    expect(acceptRace.ok).toBe(true);
+    if (regRace.ok) {
+      // Registration won first; acceptance also succeeded -> registrant remains blocked on accept
+      const delayedAccept = await testRepos.invitations.acceptInvitation({
+        tokenHash: raceHash,
+        actorUserId: regRace.data.userId,
+        requestId: uuid(),
+        now: mutableNow,
+      });
+      expect(delayedAccept).toMatchObject({ ok: false, code: 'INVITATION_EXHAUSTED' });
+    } else {
+      expect(regRace.code).toBe('FORBIDDEN');
+    }
+
+    // 4. Finding 2.2 & 2.3: acceptInvitation and declineInvitation lifecycle enforcement in PostgreSQL
+    const anotherUser = await seedUser('LifecycleUser');
+    const expRaw = tokenCrypto.generateOpaqueToken();
+    await prisma.invitation.create({
+      data: {
+        groupId,
+        tokenHash: tokenCrypto.sha256Hex(expRaw),
+        createdBy: owner.id,
+        createdAt: new Date(mutableNow.getTime() - 120_000),
+        expiresAt: new Date(mutableNow.getTime() - 60_000),
+        maxUses: 2,
+      },
+    });
+    const revRaw = tokenCrypto.generateOpaqueToken();
+    const revCreated = await testRepos.invitations.createInvitation({
+      groupId,
+      actorUserId: owner.id,
+      tokenHash: tokenCrypto.sha256Hex(revRaw),
+      expiresAt: new Date(mutableNow.getTime() + 86_400_000),
+      maxUses: 2,
+      inviteeEmail: null,
+      requestId: uuid(),
+      now: mutableNow,
+    });
+    expect(revCreated.ok).toBe(true);
+    if (!revCreated.ok) return;
+
+    await testRepos.invitations.revokeInvitation({
+      groupId,
+      invitationId: revCreated.data.id,
+      actorUserId: owner.id,
+      requestId: uuid(),
+      now: mutableNow,
+    });
+
+    expect(
+      await testRepos.invitations.acceptInvitation({
+        tokenHash: tokenCrypto.sha256Hex(expRaw),
+        actorUserId: anotherUser.id,
+        requestId: uuid(),
+        now: mutableNow,
+      }),
+    ).toMatchObject({ ok: false, code: 'INVITATION_INVALID' });
+
+    expect(
+      await testRepos.invitations.acceptInvitation({
+        tokenHash: tokenCrypto.sha256Hex(revRaw),
+        actorUserId: anotherUser.id,
+        requestId: uuid(),
+        now: mutableNow,
+      }),
+    ).toMatchObject({ ok: false, code: 'INVITATION_INVALID' });
+
+    expect(
+      await testRepos.invitations.acceptInvitation({
+        tokenHash: tokenCrypto.sha256Hex('non-existent-accept-token-123456'),
+        actorUserId: anotherUser.id,
+        requestId: uuid(),
+        now: mutableNow,
+      }),
+    ).toMatchObject({ ok: false, code: 'INVITATION_INVALID' });
+
+    // Concurrent revoke vs accept leaves invitation revoked or accepted atomically
+    const concRevRaw = tokenCrypto.generateOpaqueToken();
+    const concRevHash = tokenCrypto.sha256Hex(concRevRaw);
+    const concCreated = await testRepos.invitations.createInvitation({
+      groupId,
+      actorUserId: owner.id,
+      tokenHash: concRevHash,
+      expiresAt: new Date(mutableNow.getTime() + 86_400_000),
+      maxUses: 1,
+      inviteeEmail: null,
+      requestId: uuid(),
+      now: mutableNow,
+    });
+    if (!concCreated.ok) return;
+    const [revRace, accRace] = await Promise.all([
+      testRepos.invitations.revokeInvitation({
+        groupId,
+        invitationId: concCreated.data.id,
+        actorUserId: owner.id,
+        requestId: uuid(),
+        now: mutableNow,
+      }),
+      testRepos.invitations.acceptInvitation({
+        tokenHash: concRevHash,
+        actorUserId: anotherUser.id,
+        requestId: uuid(),
+        now: mutableNow,
+      }),
+    ]);
+    expect(revRace.ok || accRace.ok).toBe(true);
+    if (!accRace.ok) {
+      expect(accRace.code).toBe('INVITATION_INVALID');
+    }
+
+    // Archived group rejects both acceptInvitation and declineInvitation
+    const archGroupSeed = await seedGroupWithMembers(['ArchOwner']);
+    const archUser = await seedUser('ArchTarget');
+    const archRaw = tokenCrypto.generateOpaqueToken();
+    const archHash = tokenCrypto.sha256Hex(archRaw);
+    await testRepos.invitations.createInvitation({
+      groupId: archGroupSeed.groupId,
+      actorUserId: archGroupSeed.owner.id,
+      tokenHash: archHash,
+      expiresAt: new Date(mutableNow.getTime() + 86_400_000),
+      maxUses: 2,
+      inviteeEmail: null,
+      requestId: uuid(),
+      now: mutableNow,
+    });
+    await testRepos.groups.archiveGroup({
+      groupId: archGroupSeed.groupId,
+      actorUserId: archGroupSeed.owner.id,
+      requestId: uuid(),
+      now: mutableNow,
+    });
+    expect(
+      await testRepos.invitations.acceptInvitation({
+        tokenHash: archHash,
+        actorUserId: archUser.id,
+        requestId: uuid(),
+        now: mutableNow,
+      }),
+    ).toMatchObject({ ok: false, code: 'GROUP_ARCHIVED' });
+    expect(
+      await testRepos.invitations.declineInvitation({
+        tokenHash: archHash,
+        actorUserId: archUser.id,
+        requestId: uuid(),
+        now: mutableNow,
+      }),
+    ).toMatchObject({ ok: false, code: 'GROUP_ARCHIVED' });
+  });
+
+  it('allows unverified existing accounts to sign in, keeps GET /get-session and sign-out working, and tracks BILLO_OWNER_EMAIL dynamically', async () => {
+    const ba = createBetterAuth(prisma);
+    const authProvider = new BetterAuthAdapter(ba);
+    const rateLimiter = new PostgresRateLimiter(prisma);
+    const tokenCrypto = new NodeTokenCrypto();
+    const ids = new UuidGenerator();
+    const passwordResetRepo = new PrismaPasswordResetRepository();
+    const password = 'existing-unverified-pass';
+    const userEmail = `unverified-${uuid()}@billo.test`;
+
+    const created = await authProvider.signUpWithEmail({
+      name: 'Existing Unverified',
+      email: userEmail,
+      password,
+      headers: new Headers(),
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+
+    const dbUser = await prisma.user.findUnique({ where: { id: created.user.id } });
+    expect(dbUser?.emailVerified).toBe(false);
+
+    const signInRes = await ba.api.signInEmail({
+      body: { email: userEmail, password },
+      asResponse: true,
+    });
+    expect(signInRes.status).toBe(200);
+    const cookie = (signInRes.headers.get('set-cookie') ?? '').split(',')[0]?.split(';')[0] ?? '';
+
+    const sessRes = await handleAuthGet(
+      new Request('http://localhost:3000/api/auth/get-session', {
+        headers: { cookie },
+      }),
+    );
+    expect(sessRes.status).toBe(200);
+    const sessJson = (await sessRes.json()) as { user?: { id: string } } | null;
+    expect(sessJson?.user?.id).toBe(created.user.id);
+
+    const signOutRes = await handleAuthPost(
+      new Request('http://localhost:3000/api/auth/sign-out', {
+        method: 'POST',
+        headers: { cookie, origin: 'http://localhost:3000', 'content-type': 'application/json' },
+        body: '{}',
+      }),
+    );
+    expect(signOutRes.status).toBe(200);
+
+    // Dynamic BILLO_OWNER_EMAIL consistency between UI helper (isConfiguredOwner) and use case
+    const prevEnv = process.env.BILLO_OWNER_EMAIL;
+    const issueReset = createIssuePasswordResetLinkUseCase({
+      authProvider: wrapAuthProvider(authProvider, {
+        async getSession() {
+          return {
+            user: created.user,
+            session: { id: 'mock-sess', expiresAt: new Date(Date.now() + 60_000) },
+          };
+        },
+      }),
+      passwordResetRepo,
+      rateLimiter,
+      crypto: tokenCrypto,
+      clock: new SystemClock(),
+      ids,
+      logger: silentLogger,
+      ownerEmail: () => process.env.BILLO_OWNER_EMAIL,
+    });
+    try {
+      delete process.env.BILLO_OWNER_EMAIL;
+      expect(isConfiguredOwner(userEmail)).toBe(false);
+      expect(
+        await issueReset({ targetEmail: userEmail, clientIp: '198.51.100.70', headers: new Headers() }),
+      ).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+
+      process.env.BILLO_OWNER_EMAIL = 'wrong-person@billo.test';
+      expect(isConfiguredOwner(userEmail)).toBe(false);
+      expect(
+        await issueReset({ targetEmail: userEmail, clientIp: '198.51.100.71', headers: new Headers() }),
+      ).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+
+      process.env.BILLO_OWNER_EMAIL = userEmail.toUpperCase();
+      expect(isConfiguredOwner(userEmail)).toBe(true);
+      const okReset = await issueReset({
+        targetEmail: userEmail,
+        clientIp: '198.51.100.72',
+        headers: new Headers(),
+      });
+      expect(okReset.ok).toBe(true);
+    } finally {
+      if (prevEnv === undefined) {
+        delete process.env.BILLO_OWNER_EMAIL;
+      } else {
+        process.env.BILLO_OWNER_EMAIL = prevEnv;
+      }
+    }
   });
 
   it('allows single first-account bootstrap on an empty DB and prevents concurrent double bootstrap', async () => {
@@ -361,5 +758,101 @@ describe('DR-010 Invite-only registration, RC-14 auth endpoint closure, and conc
       expect(failures[0]).toMatchObject({ ok: false, code: 'FORBIDDEN' });
       expect(await db.user.count()).toBe(1);
     });
-  }, 60_000);
+
+    // 3. Failure & timeout rollback cleanly release pg_advisory_xact_lock without creating multiple users
+    await withIsolatedDb(async (db) => {
+      const base = buildUseCasesForClient(db, { bootstrapLockTimeoutMs: 400 });
+      let failOnce = true;
+      const flakyAuthProvider = wrapAuthProvider(base.authProvider, {
+        async signUpWithEmail(input) {
+          if (failOnce) {
+            failOnce = false;
+            throw new Error('simulated transient signup failure');
+          }
+          return base.authProvider.signUpWithEmail(input);
+        },
+      });
+      const flakyRegister = createRegisterUserUseCase({
+        authProvider: flakyAuthProvider,
+        rateLimiter: base.rateLimiter,
+        registrationGate: base.registrationGate,
+        tokenCrypto: new NodeTokenCrypto(),
+        clock: new SystemClock(),
+        ids: new UuidGenerator(),
+        logger: silentLogger,
+      });
+
+      const failedPromise = flakyRegister({
+        name: 'Flaky First',
+        email: 'flaky@billo.test',
+        password: 'flaky-password-123',
+        clientIp: '198.51.100.20',
+        headers: new Headers(),
+      });
+      const recoveredPromise = flakyRegister({
+        name: 'Recovered Owner',
+        email: 'recovered@billo.test',
+        password: 'recovered-password-123',
+        clientIp: '198.51.100.21',
+        headers: new Headers(),
+      });
+
+      await expect(failedPromise).rejects.toThrow('simulated transient signup failure');
+      expect(await recoveredPromise).toMatchObject({ ok: true });
+      expect(await db.user.count()).toBe(1);
+
+      // Timeout inside lock on already-populated DB rolls back without releasing a 2nd account
+      await expect(
+        base.registrationGate.withBootstrapLock(async () => {
+          await new Promise((r) => setTimeout(r, 700));
+          return true;
+        }),
+      ).rejects.toThrow();
+    });
+
+    // 4. Deliberately delayed (>30s) first bootstrap while second arrives after 30s -> strictly 1 user
+    await withIsolatedDb(async (db) => {
+      const base = buildUseCasesForClient(db);
+      let firstCall = true;
+      const slowAuthProvider = wrapAuthProvider(base.authProvider, {
+        async signUpWithEmail(input) {
+          if (firstCall) {
+            firstCall = false;
+            await new Promise((r) => setTimeout(r, 31_000));
+          }
+          return base.authProvider.signUpWithEmail(input);
+        },
+      });
+      const slowRegister = createRegisterUserUseCase({
+        authProvider: slowAuthProvider,
+        rateLimiter: base.rateLimiter,
+        registrationGate: base.registrationGate,
+        tokenCrypto: new NodeTokenCrypto(),
+        clock: new SystemClock(),
+        ids: new UuidGenerator(),
+        logger: silentLogger,
+      });
+
+      const firstPromise = slowRegister({
+        name: 'Slow Real Owner',
+        email: 'slow-owner@billo.test',
+        password: 'slow-owner-password-123',
+        clientIp: '198.51.100.30',
+        headers: new Headers(),
+      });
+
+      await new Promise((r) => setTimeout(r, 30_200));
+      const lateArrival = await slowRegister({
+        name: 'Post-30s Attacker',
+        email: 'late-attacker@billo.test',
+        password: 'late-attacker-password-123',
+        clientIp: '198.51.100.31',
+        headers: new Headers(),
+      });
+
+      expect(await firstPromise).toMatchObject({ ok: true });
+      expect(lateArrival).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+      expect(await db.user.count()).toBe(1);
+    });
+  }, 120_000);
 });

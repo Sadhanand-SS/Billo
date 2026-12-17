@@ -12,7 +12,7 @@ import {
   canRevokeInvitation,
   requireActiveMember,
 } from '@/domain/policies/group-policies';
-import { inviteReservationRange } from '@/infrastructure/auth/registration-gate';
+import { inviteReservationLikePattern } from '@/infrastructure/auth/registration-gate';
 import { prisma } from '@/infrastructure/db/prisma';
 
 function toSnapshot(row: {
@@ -152,10 +152,10 @@ export class PrismaInvitationRepository implements InvitationRepositoryPort {
         },
       });
 
-      const { prefix, upperBound } = inviteReservationRange(invitation.id);
+      const keyPattern = inviteReservationLikePattern(invitation.id);
       await tx.$executeRaw`
         DELETE FROM billo_rate_limit
-        WHERE "key" >= ${prefix} AND "key" < ${upperBound}
+        WHERE "key" LIKE ${keyPattern} ESCAPE '\'
       `;
 
       await tx.auditEvent.create({
@@ -307,10 +307,10 @@ export class PrismaInvitationRepository implements InvitationRepositoryPort {
 
       // Release this user's pending registration reservation (or clear all once exhausted)
       if (claimedRow.use_count >= claimedRow.max_uses) {
-        const { prefix, upperBound } = inviteReservationRange(inv.id);
+        const keyPattern = inviteReservationLikePattern(inv.id);
         await tx.$executeRaw`
           DELETE FROM billo_rate_limit
-          WHERE "key" >= ${prefix} AND "key" < ${upperBound}
+          WHERE "key" LIKE ${keyPattern} ESCAPE '\'
         `;
       } else {
         await tx.billoRateLimit.deleteMany({

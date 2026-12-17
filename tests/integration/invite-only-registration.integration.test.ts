@@ -12,7 +12,7 @@ import {
   handleAuthPost,
   isConfiguredOwner,
 } from '@/composition/auth';
-import { inviteReservationRange } from '@/infrastructure/auth/registration-gate';
+import { inviteReservationPrefix } from '@/infrastructure/auth/registration-gate';
 import { createIssuePasswordResetLinkUseCase } from '@/application/use-cases/auth/issue-password-reset-link';
 import { createBetterAuth } from '@/infrastructure/auth/better-auth';
 import {
@@ -998,9 +998,9 @@ describe('DR-010 Invite-only registration, RC-14 auth endpoint closure, and conc
     expect(firstSignup.ok).toBe(true);
     if (!firstSignup.ok) return;
 
-    const { prefix, upperBound } = inviteReservationRange(invCreated.data.id);
+    const reservationPrefix = inviteReservationPrefix(invCreated.data.id);
     const activeReservations = await prisma.billoRateLimit.count({
-      where: { key: { gte: prefix, lt: upperBound } },
+      where: { key: { startsWith: reservationPrefix } },
     });
     expect(activeReservations).toBe(1);
 
@@ -1024,7 +1024,7 @@ describe('DR-010 Invite-only registration, RC-14 auth endpoint closure, and conc
     });
     expect(accepted.ok).toBe(true);
     const leftoverAfterAccept = await prisma.billoRateLimit.count({
-      where: { key: { gte: prefix, lt: upperBound } },
+      where: { key: { startsWith: reservationPrefix } },
     });
     expect(leftoverAfterAccept).toBe(0);
 

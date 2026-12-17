@@ -12,14 +12,13 @@ export const INVITE_REGISTRATION_RESERVATION_TTL_MS = 15 * 60 * 1000;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-export function inviteReservationRange(invitationId: string): {
-  prefix: string;
-  upperBound: string;
-} {
-  return {
-    prefix: `invite-reg:${invitationId}:`,
-    upperBound: `invite-reg:${invitationId};`,
-  };
+export function inviteReservationPrefix(invitationId: string): string {
+  return `invite-reg:${invitationId}:`;
+}
+
+export function inviteReservationLikePattern(invitationId: string): string {
+  const escaped = inviteReservationPrefix(invitationId).replace(/[\\%_]/g, '\\$&');
+  return `${escaped}%`;
 }
 
 export class PostgresRegistrationGate implements RegistrationGatePort {
@@ -58,12 +57,12 @@ export class PostgresRegistrationGate implements RegistrationGatePort {
       return false;
     }
 
-    const { prefix, upperBound } = inviteReservationRange(inv.id);
+    const keyPattern = inviteReservationLikePattern(inv.id);
     const staleBefore = new Date(now.getTime() - INVITE_REGISTRATION_RESERVATION_TTL_MS);
     const rows = await this.db.$queryRaw<Array<{ cnt: number }>>`
       SELECT COUNT(*)::int AS cnt
       FROM billo_rate_limit
-      WHERE "key" >= ${prefix} AND "key" < ${upperBound}
+      WHERE "key" LIKE ${keyPattern} ESCAPE '\'
         AND window_start > ${staleBefore}
     `;
     const activeReservations = rows[0]?.cnt ?? 0;
@@ -128,19 +127,20 @@ export class PostgresRegistrationGate implements RegistrationGatePort {
         return { allowed: false };
       }
 
-      const { prefix, upperBound } = inviteReservationRange(inv.id);
+      const prefix = inviteReservationPrefix(inv.id);
+      const keyPattern = inviteReservationLikePattern(inv.id);
       const staleBefore = new Date(now.getTime() - INVITE_REGISTRATION_RESERVATION_TTL_MS);
 
       await tx.$executeRaw`
         DELETE FROM billo_rate_limit
-        WHERE "key" >= ${prefix} AND "key" < ${upperBound}
+        WHERE "key" LIKE ${keyPattern} ESCAPE '\'
           AND window_start <= ${staleBefore}
       `;
 
       const activeRows = await tx.$queryRaw<Array<{ cnt: number }>>`
         SELECT COUNT(*)::int AS cnt
         FROM billo_rate_limit
-        WHERE "key" >= ${prefix} AND "key" < ${upperBound}
+        WHERE "key" LIKE ${keyPattern} ESCAPE '\'
           AND window_start > ${staleBefore}
       `;
       const activeReservations = activeRows[0]?.cnt ?? 0;
